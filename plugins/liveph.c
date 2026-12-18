@@ -51,6 +51,7 @@
 #define FN_MOVIE_REC_STOP_FULL      0x066B2EF1u /* Full UI/audio/VCL clean movie stop wrapper */
 #define FN_SOFT_KEY_INJECT          0x066435A1u /* Official soft-key injector(mask, state: 0=press, 2=release) */
 #define FN_IS_MOVIE_DIAL            0x066B968Bu /* Returns 1 on Creative Video / M-Movie dial, 0 on Photo dial */
+#define VA_KEY_REMOTE_PRESS         0x07106824u /* Core s5_key_remote_press (same verified path as s5_dev.py) */
 
 #define S5_FS_READ_MODE             0x0001u
 #define S5_FS_TRUNC_MODE            0x0200u
@@ -4214,6 +4215,20 @@ static int32_t s_auto_cover    = 1; /* auto extract first frame with native Play
 static int32_t s_paused        = 0;
 static volatile uint8_t s_auto_cover_armed = 0u;
 static char     s_auto_cover_stem[16];
+static volatile uint32_t s_still_event = 0u;
+static volatile uint8_t s_live_pre_rec_req = 0u;
+static volatile uint8_t s_live_pre_inject_rec = 0u;
+static volatile uint32_t s_live_rec_bypass_until = 0u;
+static volatile uint8_t s_live_pre_still_wait = 0u;
+static volatile uint8_t s_live_pre_jpg_ready = 0u;
+static volatile uint8_t s_live_pre_rw2_ready = 0u;
+static volatile uint8_t s_live_pre_cover_ready = 0u;
+static volatile uint8_t s_live_hud_shutter_req = 0u;
+static S5KeyHandle s_act_live = S5_KEY_INVALID_HANDLE;
+static S5KeyHandle s_act_rec = S5_KEY_INVALID_HANDLE;
+static char s_live_pre_jpg_path[PATH_CAP];
+static char s_live_pre_rw2_path[PATH_CAP];
+static char s_live_pre_cover_path[PATH_CAP];
 
 /* Hook handles */
 static S5HookId          s_id_pwr       = S5_HOOK_INVALID_ID;
@@ -4635,6 +4650,7 @@ static void pending_clear_all(void) {
     s_pb_cur_stem[0] = '\0';
 }
 
+__attribute__((unused))
 static void live_auto_cover_arm(const char *stem) {
     if (!s_auto_cover || !s_live_auto || s_paused || !stem || !stem[0]) return;
     if (s_auto_cover_armed) return;
@@ -4773,6 +4789,7 @@ static uint32_t hook_fs_close(uint32_t fd, uint32_t flags) {
             s_open_fds[i].used = 0u;
 
             path_basename(s_close_tmp, s_last_media, sizeof(s_last_media));
+            if (kind == 2u || kind == 3u) s_still_event++;
             if (kind == 1u) {
                 s_hsp_mode_active = 1u;
                 ff_strcpy(s_last_hsp, s_close_tmp, PATH_CAP);
@@ -4781,6 +4798,10 @@ static uint32_t hook_fs_close(uint32_t fd, uint32_t flags) {
             } else if (kind == 2u) {
                 ff_strcpy(s_last_rw2, s_close_tmp, PATH_CAP);
                 s_last_rw2_drv = drv;
+                if (s_live_pre_still_wait && s_live_auto && s_auto_cover) {
+                    ff_strcpy(s_live_pre_rw2_path, s_close_tmp, PATH_CAP);
+                    s_live_pre_rw2_ready = 1u;
+                }
                 if (s_rw2_auto && !s_paused) {
                     make_companion_jpg_path(s_close_tmp, s_close_aux, PATH_CAP);
                     (void)queue_push(JOB_RW2, 0u, drv, s_close_tmp, s_close_aux);
@@ -4790,6 +4811,10 @@ static uint32_t hook_fs_close(uint32_t fd, uint32_t flags) {
                 s_scan_dirty = 1u;
                 ff_strcpy(s_last_jpg, s_close_tmp, PATH_CAP);
                 s_last_jpg_drv = drv;
+                if (s_live_pre_still_wait && s_live_auto && s_auto_cover) {
+                    ff_strcpy(s_live_pre_jpg_path, s_close_tmp, PATH_CAP);
+                    s_live_pre_jpg_ready = 1u;
+                }
                 catalog_add_entry(s_jpg_list, &s_jpg_cnt, &s_jpg_sel, drv, s_close_tmp);
                 int this_frame = (s_live_frame_open && fd == s_live_frame_fd);
                 if (this_frame) {
@@ -4828,18 +4853,24 @@ static uint32_t hook_fs_close(uint32_t fd, uint32_t flags) {
                     if (!s_last_live_stem[0] || !ff_streq_ci(vstem, s_last_live_stem)) {
                         ff_strcpy(s_last_live_stem, vstem, sizeof(s_last_live_stem));
                         if (s_live_cover == LIVE_COVER_PICK_FRAME) {
-                            uint32_t ep = s_rec_start_epoch ? s_rec_start_epoch : fmt_rtc_now_epoch();
-                            pending_add(drv, s_close_tmp, ep);
                             s_pick_stage = 0u;
-                            if (s_auto_cover) {
-                                live_auto_cover_arm(vstem);
-                                ff_strcpy(s_last_result, "自动提取首帧...", sizeof(s_last_result));
+                            if (s_auto_cover && s_live_pre_cover_ready && s_live_pre_cover_path[0]) {
+                                /* Fast path: SHUTTER_FULL was captured before this clip started.
+                                 * It is already a real still (JPEG or RW2 preview); skip Playback UI. */
+                                (void)queue_push(JOB_LIVE_PAIR, 0u, drv, s_close_tmp, s_live_pre_cover_path);
+                                s_live_pre_cover_ready = 0u;
+                                s_live_pre_cover_path[0] = '\0';
+                                ff_strcpy(s_last_result, "静帧已取，后台合成", sizeof(s_last_result));
                             } else {
-                                ff_strcpy(s_last_result, "待选帧(请按回放键)", sizeof(s_last_result));
-                            }
-                            if (s_api) {
-                                if (s_hud_id >= 0) (void)s_api->ui_set_hud_visible(s_hud_id, 1);
-                                s_api->fw_commit_ui();
+                                uint32_t ep = s_rec_start_epoch ? s_rec_start_epoch : fmt_rtc_now_epoch();
+                                pending_add(drv, s_close_tmp, ep);
+                                ff_strcpy(s_last_result,
+                                          s_auto_cover ? "静帧失败，请回放存帧" : "待选帧(请按回放键)",
+                                          sizeof(s_last_result));
+                                if (s_api) {
+                                    if (s_hud_id >= 0) (void)s_api->ui_set_hud_visible(s_hud_id, 1);
+                                    s_api->fw_commit_ui();
+                                }
                             }
                         } else if (s_last_jpg[0]) {
                             (void)queue_push(JOB_LIVE_AUTO, 0u, drv, s_close_tmp, s_last_jpg);
@@ -5427,6 +5458,15 @@ static void live_auto_key(uint32_t mask, uint32_t hold_ms) {
     if (s_api && s_api->yield_ms) s_api->yield_ms(100u);
 }
 
+/* FN_SOFT_KEY_INJECT does not produce a still for the shutter bits (verified
+ * on V2.90). Queue the verified Core remote-physical-key path instead; the
+ * uiTSK heartbeat dispatches it exactly like `s5_dev.py press shutter:300`. */
+static void live_phys_key_click(uint32_t mask, uint32_t hold_ms) {
+    int (*remote_press)(uint32_t, uint32_t, uint32_t) =
+        (int (*)(uint32_t, uint32_t, uint32_t))(uintptr_t)(VA_KEY_REMOTE_PRESS | 1u);
+    (void)remote_press(0u, mask, hold_ms);
+}
+
 static int live_auto_wait_screen(uint16_t want, uint32_t timeout_ms) {
     uint32_t waited = 0u;
     while (waited <= timeout_ms) {
@@ -5541,6 +5581,90 @@ static void live_auto_cover_run(void) {
     if (s_api) s_api->fw_commit_ui();
 }
 
+/* Fast path: the REC key is temporarily consumed in LiveView. We take one
+ * native still (JPG when the image quality saves one, otherwise RW2 preview),
+ * then inject REC to start the normal 3 s recording. The still becomes the
+ * cover, so no Playback/UI round-trip is needed. */
+static int liveph_rec_key_action(void *ctx, const S5KeyEvent *ev) {
+    (void)ctx;
+    if (!ev || !(ev->ev_flags & S5_KEY_EV_PRESS)) return S5_KEY_PASS;
+    if (!s_live_auto || !s_auto_cover) return S5_KEY_PASS;
+    if (s_live_pre_inject_rec) return S5_KEY_PASS;
+    if (s_live_rec_bypass_until &&
+        (int32_t)(fmt_tick_ms() - s_live_rec_bypass_until) < 0)
+        return S5_KEY_PASS;
+    if (s_rec_active || (*(const volatile uint8_t *)(uintptr_t)ADDR_MOVIE_REC_FLAG) != 0u)
+        return S5_KEY_PASS; /* let the stock REC key stop an active clip */
+    if (s_live_pre_rec_req || s_live_pre_still_wait || s_live_pre_cover_ready)
+        return S5_KEY_CONSUME;
+    if (s_busy || s_q_head != s_q_tail) {
+        if (s_api && s_api->ui_toast) s_api->ui_toast("后台处理中，请稍后再拍", 1600u);
+        return S5_KEY_CONSUME;
+    }
+    s_live_pre_rec_req = 1u;
+    return S5_KEY_CONSUME;
+}
+
+static void live_pre_rec_run(void) {
+    s_live_pre_rec_req = 0u;
+    if (!s_live_auto || !s_auto_cover || s_paused || s_rec_active) return;
+    s_live_pre_jpg_ready = 0u;
+    s_live_pre_rw2_ready = 0u;
+    s_live_pre_jpg_path[0] = '\0';
+    s_live_pre_rw2_path[0] = '\0';
+    uint32_t ev0 = s_still_event;
+    __asm__ volatile("dmb" ::: "memory");
+    s_live_pre_still_wait = 1u;
+
+    /* Queue the shutter from the UI thread (the HUD render callback), not
+     * from this Core-1 worker. Cross-core queue enqueue from here was not
+     * delivered by the uiTSK heartbeat on V2.90. */
+    s_live_hud_shutter_req = 1u;
+    if (s_api) s_api->fw_commit_ui();
+    for (uint32_t w = 0u; w < 60u && s_still_event == ev0 && !s_stopping; ++w)
+        s_api->yield_ms(100u);
+    s_live_hud_shutter_req = 0u;
+
+    if (s_still_event != ev0) {
+        /* RAW+FINE produces two closes; let the JPG companion arrive if present. */
+        for (uint32_t w = 0u; w < 18u && !s_live_pre_jpg_ready && !s_stopping; ++w)
+            s_api->yield_ms(50u);
+    }
+    s_live_pre_still_wait = 0u;
+    __asm__ volatile("dmb" ::: "memory");
+
+    if (s_live_pre_jpg_ready) {
+        ff_strcpy(s_live_pre_cover_path, s_live_pre_jpg_path, PATH_CAP);
+        s_live_pre_cover_ready = 1u;
+    } else if (s_live_pre_rw2_ready) {
+        ff_strcpy(s_live_pre_cover_path, s_live_pre_rw2_path, PATH_CAP);
+        s_live_pre_cover_ready = 1u;
+    } else {
+        s_live_pre_cover_path[0] = '\0';
+        s_live_pre_cover_ready = 0u;
+    }
+
+    if (!s_live_pre_cover_ready) {
+        if (s_api && s_api->ui_toast)
+            s_api->ui_toast("静帧失败，已录视频可手动回放存帧", 1800u);
+    }
+
+    /* Bypass our own REC action for this injected start; the stock handler
+     * receives the real press and starts the 3 s recording. */
+    s_live_pre_inject_rec = 1u;
+    __asm__ volatile("dmb" ::: "memory");
+    live_auto_key(PHYS_BIT_KEY_MOVIE, 100u);
+
+    for (uint32_t w = 0u; w < 40u && !s_rec_active && !s_stopping; ++w)
+        s_api->yield_ms(50u);
+    s_live_pre_inject_rec = 0u;
+    if (!s_rec_active) {
+        s_live_pre_cover_ready = 0u;
+        s_live_pre_cover_path[0] = '\0';
+        if (s_api && s_api->ui_toast) s_api->ui_toast("实况录制未启动", 1600u);
+    }
+}
+
 static void fmt_worker_entry(uint32_t exinf) {
     (void)exinf;
     rtos_tslp_tsk_t fn_tslp = (rtos_tslp_tsk_t)(uintptr_t)FN_TSLP_TSK;
@@ -5560,6 +5684,10 @@ static void fmt_worker_entry(uint32_t exinf) {
         if (s_rec_active || (*(const volatile uint8_t *)(uintptr_t)ADDR_MOVIE_REC_FLAG) != 0u) {
             if (s_api) s_api->fw_commit_ui();
             (void)fn_tslp(200);
+            continue;
+        }
+        if (s_live_pre_rec_req && s_q_head == s_q_tail && !s_busy) {
+            live_pre_rec_run();
             continue;
         }
         if (s_auto_cover_armed && s_q_head == s_q_tail && !s_busy) {
@@ -5825,6 +5953,7 @@ static void fmt_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
             s_rec_stop_phase = 2u;
         } else if (s_rec_stop_phase == 2u && elapsed_ms >= 4300u) {
             fw_soft_key_t fn_soft_key = (fw_soft_key_t)(uintptr_t)FN_SOFT_KEY_INJECT;
+            s_live_rec_bypass_until = fmt_tick_ms() + 800u;
             fn_soft_key(PHYS_BIT_KEY_MOVIE, 0u);
             fn_soft_key(PHYS_BIT_KEY_MOVIE, 2u);
             s_rec_stop_phase = 3u;
@@ -6063,6 +6192,10 @@ static int fmt_hud_key(void *ctx, uint32_t key) {
 static void liveph_live_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
     (void)ctx; (void)surf_h;
     if (!s_api || !s_live_auto || s_stopping) return;
+    if (s_live_hud_shutter_req) {
+        s_live_hud_shutter_req = 0u;
+        live_phys_key_click(PHYS_BIT_SHUTTER_ANY, 300u);
+    }
     const char *label = "LIVE 3s";
     int32_t tw = s_api->gfx_measure_text(1u, label);
     int32_t bw = tw + 26;
@@ -6603,7 +6736,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         {
             .plugin_fourcc = FOURCC_FMTF, .item_id = 27u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "自动提取首帧",
+            .label = "自动静帧封面(快速)",
             .ctx = &s_auto_cover, .get_val = ff_get_i32, .set_val = ff_set_bool,
         },
     };
@@ -6697,7 +6830,21 @@ int s5_plugin_init(const S5CoreApi *api) {
             .ctx             = 0,
             .on_action       = liveph_live_key_toggle,
         };
-        (void)api->key_register_action(&live_act);
+        s_act_live = api->key_register_action(&live_act);
+        static const S5KeyActionSpec rec_act = {
+            .plugin_fourcc   = FOURCC_FMTF,
+            .action_id       = 31u,
+            .long_press_ms   = 0u,
+            .label           = "实况：一键静帧+视频",
+            .default_key_id  = S5_KEY_ID_MOVIE,
+            .default_hold_id = 0u,
+            .scope_mask      = S5_KEY_SCOPE_LIVEVIEW,
+            .ev_mask         = S5_KEY_EV_PRESS,
+            .priority        = 20,
+            .ctx             = 0,
+            .on_action       = liveph_rec_key_action,
+        };
+        s_act_rec = api->key_register_action(&rec_act);
     }
 
     api->trace_push('M');
@@ -6740,6 +6887,18 @@ static void lph_v3_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) 
     s_abort_flag = 1u;
     s_live_auto = 0;
     s_auto_cover_armed = 0u;
+    s_live_pre_rec_req = 0u;
+    s_live_pre_still_wait = 0u;
+    s_live_pre_cover_ready = 0u;
+    s_live_pre_inject_rec = 0u;
+    s_live_rec_bypass_until = 0u;
+    s_live_hud_shutter_req = 0u;
+    if (s_api && s_api->key_unregister_action) {
+        if (s_act_live != S5_KEY_INVALID_HANDLE) (void)s_api->key_unregister_action(s_act_live);
+        if (s_act_rec  != S5_KEY_INVALID_HANDLE) (void)s_api->key_unregister_action(s_act_rec);
+        s_act_live = S5_KEY_INVALID_HANDLE;
+        s_act_rec  = S5_KEY_INVALID_HANDLE;
+    }
     if (reason == S5_DEINIT_UNLOAD && s_api && s_api->yield_ms) {
         for (uint32_t i = 0u; i < 600u &&
                                (s_busy || (s_worker_tid > 0 && !s_worker_exited)); ++i)
