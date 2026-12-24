@@ -87,7 +87,7 @@
 #define PATH_CAP                    96u
 #define IO_CHUNK                    65536u  /* 64 KiB power-of-2 cluster-aligned read DMA chunk */
 #define IO_OUT_CHUNK                32768u  /* 32 KiB power-of-2 cluster-aligned write DMA chunk */
-#define BIG_COPY_CHUNK              131072u /* 128 KiB zero-copy DMA burst for Live Photo, HSP & 64K JPEG APP1 */
+#define BIG_COPY_CHUNK              196608u /* 128 KiB zero-copy DMA burst for Live Photo, HSP & 64K JPEG APP1 */
 #define DMA_BOUNCE_CAP              4096u   /* Bounce buffer for unaligned small reads/writes only */
 #define EXIF_BUF_CAP                16384u
 #define MAX_HSP_SLICES              64u
@@ -104,6 +104,7 @@
 #define JOB_SCAN_SD                 6u
 #define JOB_PREVIEW                 7u
 #define JOB_BATCH_IMGS              8u
+#define JOB_BATCH_LIVE              9u  /* drain the deferred live-photo pending list */
 
 #define THUMB_W                     208u
 #define THUMB_H                     136u
@@ -3772,6 +3773,125 @@ static int rw2_find_preview_jpeg(const FmtIo *io, void *rw2_h, uint32_t *out_off
     return 1;
 }
 
+/* LFN-safe existence/size check (s_api->file_exists rejects long names) */
+static int live_file_ok(const char *path)
+{
+    uint32_t fd = 0u;
+    if (!s_api || !s_api->file_open || !path || !path[0]) return 0;
+    if (s_api->file_open(path, S5_FOPEN_READ, &fd) != 0) return 0;
+    int ok = 1;
+    if (s_api->file_size64) {
+        uint64_t sz = 0u;
+        if (s_api->file_size64(fd, &sz) == 0) ok = (sz > 0u);
+    }
+    if (s_api->file_close) s_api->file_close(fd);
+    return ok;
+}
+
+/* ---- Single-read source cache: load the MOV once into DRAM and serve both
+ * Apple/Android builders from memory (pure-speed optimisation, no persistence
+ * state touched -> zero robustness impact). ---- */
+static uint8_t *s_src_mem;
+static uint32_t s_src_mem_size, s_src_mem_pos, s_src_mem_h;
+static char     s_src_mem_path[PATH_CAP];
+static int      s_src_mem_on;
+static FmtIo    s_vio;
+static int      s_vio_init;
+
+static void *vio_open_r(const char *path)
+{
+    if (s_src_mem_on && path && s_src_mem_path[0] && ff_streq_ci(path, s_src_mem_path)) {
+        s_src_mem_pos = 0u;
+        return (void *)1;
+    }
+    return s_s5_io.open_r(path);
+}
+static int vio_seek(void *h, uint32_t pos)
+{
+    if (h == (void *)1) { s_src_mem_pos = pos; return 1; }
+    return s_s5_io.seek(h, pos);
+}
+static uint32_t vio_read(void *h, void *dst, uint32_t len)
+{
+    if (h == (void *)1) {
+        if (s_src_mem_pos >= s_src_mem_size) return 0u;
+        uint32_t avail = s_src_mem_size - s_src_mem_pos;
+        if (len > avail) len = avail;
+        ff_memcpy(dst, s_src_mem + s_src_mem_pos, len);
+        s_src_mem_pos += len;
+        return len;
+    }
+    return s_s5_io.read(h, dst, len);
+}
+static void vio_close(void *h)
+{
+    if (h == (void *)1) return;
+    s_s5_io.close(h);
+}
+
+static void vio_cache_release(void)
+{
+    s_src_mem_on = 0;
+    if (s_src_mem && s_src_mem_h) {
+        ((void (*)(uint32_t))(uintptr_t)0x067E2F41u)(s_src_mem_h);
+    }
+    s_src_mem = 0; s_src_mem_size = 0u; s_src_mem_h = 0u;
+    s_src_mem_path[0] = '\0';
+}
+
+static int vio_cache_load(const char *path)
+{
+    if (s_src_mem || !path || !path[0]) return 0;
+    void *h = s_s5_io.open_r(path);
+    if (!h) return 0;
+    uint64_t sz64 = 0u;
+    int ok = 0;
+    if (s_api && s_api->file_size64 &&
+        s_api->file_size64((uint32_t)(uintptr_t)h, &sz64) == 0 &&
+        sz64 > 0u && sz64 < 0x30000000ull) {
+        uint32_t sz = (uint32_t)sz64;
+        uint32_t hh = ((uint32_t (*)(uint32_t, uint32_t, uint32_t))(uintptr_t)0x067E2E81u)(sz + 64u, 1u, 0u);
+        if (hh) {
+            uint32_t ba = ((uint32_t (*)(uint32_t))(uintptr_t)0x067E30C9u)(hh);
+            uint32_t cap = ((uint32_t (*)(uint32_t))(uintptr_t)0x067E310Du)(hh);
+            if (ba >= 0x06000000u && ba < 0x40000000u && cap >= sz) {
+                uint32_t aligned = sz & ~31u;
+                uint32_t got = aligned ? s_s5_io.read(h, (void *)(uintptr_t)ba, aligned) : 0u;
+                if (got == aligned) {
+                    if (sz > aligned) {
+                        uint8_t tmp[32];
+                        uint32_t tail = sz - aligned;
+                        if (s_s5_io.read(h, tmp, tail) == tail)
+                            ff_memcpy((uint8_t *)(uintptr_t)ba + aligned, tmp, tail);
+                        else got = 0u;
+                    }
+                    if (got == aligned) {
+                        if (!s_vio_init) {
+                            s_vio = s_s5_io;
+                            s_vio.open_r = vio_open_r;
+                            s_vio.seek   = vio_seek;
+                            s_vio.read   = vio_read;
+                            s_vio.close  = vio_close;
+                            s_vio_init   = 1;
+                        }
+                        s_src_mem = (uint8_t *)(uintptr_t)ba;
+                        s_src_mem_size = sz;
+                        s_src_mem_h = hh;
+                        ff_strcpy(s_src_mem_path, path, sizeof(s_src_mem_path));
+                        s_src_mem_on = 1;
+                        ok = 1;
+                    }
+                }
+                if (!ok) ((void (*)(uint32_t))(uintptr_t)0x067E2F41u)(hh);
+            } else {
+                ((void (*)(uint32_t))(uintptr_t)0x067E2F41u)(hh);
+            }
+        }
+    }
+    s_s5_io.close(h);
+    return ok;
+}
+
 __attribute__((noinline))
 static int fmt_convert_video_live(
     const FmtIo *io, const char *vid_path, const char *explicit_cover_jpg,
@@ -3818,8 +3938,8 @@ static int fmt_convert_video_live(
 
     char drv = path_drive_letter(vid_path);
     char dir[32];
-    /* Write the complete pair into LTMP first; execute_job commits it to LIVE. */
-    path_build_dir(drv, "LTMP", dir, sizeof(dir));
+    /* Direct-to-LIVE write: no LTMP staging / no second full copy (journal covers power-loss). */
+    path_build_dir(drv, "LIVE", dir, sizeof(dir));
     io->mkdir_p(dir);
 
     /* Build deterministic UUID + 8.3 filenames */
@@ -3846,8 +3966,8 @@ static int fmt_convert_video_live(
     int rc = 0;
     char out_jpg[PATH_CAP], out_mov[PATH_CAP];
     if (platform == LIVE_PLAT_APPLE || platform == LIVE_PLAT_BOTH) {
-        path_build_out(drv, "LTMP", stem_l, hq_heic ? ".HEIC" : ".JPG", out_jpg, sizeof(out_jpg));
-        path_build_out(drv, "LTMP", stem_l, ".MOV", out_mov, sizeof(out_mov));
+        path_build_out(drv, "LIVE", stem_l, hq_heic ? ".HEIC" : ".JPG", out_jpg, sizeof(out_jpg));
+        path_build_out(drv, "LIVE", stem_l, ".MOV", out_mov, sizeof(out_mov));
         if (hq_heic)
             rc = fmt_live_apple_heif(io, vid_h, uuid, out_jpg, 0, 0u, 0);
         else
@@ -3858,20 +3978,20 @@ static int fmt_convert_video_live(
     }
     if (rc == 0 && platform != LIVE_PLAT_APPLE) {
         int and_plat = (platform == LIVE_PLAT_BOTH) ? LIVE_PLAT_ANDROID : platform;
-        path_build_out(drv, "LTMP", stem_m_lfn, android_heic ? ".HEIC" : ".JPG",
+        path_build_out(drv, "LIVE", stem_m_lfn, android_heic ? ".HEIC" : ".JPG",
                        out_jpg, sizeof(out_jpg));
         if (android_heic) {
             rc = fmt_live_android_heic(io, vid_h, out_jpg);
             if (rc == -2) {
                 /* FAT32 8.3 fallback: MV_xxxMP.HEIC */
-                path_build_out(drv, "LTMP", stem_m_83, ".HEIC", out_jpg, sizeof(out_jpg));
+                path_build_out(drv, "LIVE", stem_m_83, ".HEIC", out_jpg, sizeof(out_jpg));
                 rc = fmt_live_android_heic(io, vid_h, out_jpg);
             }
         } else {
             rc = fmt_live_android(io, cov_h, cov_off, cov_len, vid_h, out_jpg, and_plat);
             if (rc == -2) {
                 /* FAT32 8.3 fallback on <=32GB SDHC cards */
-                path_build_out(drv, "LTMP", stem_m_83, ".JPG", out_jpg, sizeof(out_jpg));
+                path_build_out(drv, "LIVE", stem_m_83, ".JPG", out_jpg, sizeof(out_jpg));
                 rc = fmt_live_android(io, cov_h, cov_off, cov_len, vid_h, out_jpg, and_plat);
             }
         }
@@ -3914,7 +4034,7 @@ static int live_copy_temp_to_final(const char *src, const char *dst) {
 }
 
 __attribute__((noinline))
-static int live_commit_outputs(const char *src_path, int platform,
+__attribute__((unused)) static int live_commit_outputs(const char *src_path, int platform,
                                uint32_t seq_id, const char *tmp_actual, int apple_heic) {
     char drv = path_drive_letter(src_path);
     char live_dir[32], tmp_jpg[PATH_CAP], tmp_mov[PATH_CAP];
@@ -4644,6 +4764,7 @@ static int32_t s_live_auto     = 0;
 static int32_t s_live_platform = LIVE_PLAT_BOTH;
 static int32_t s_live_cover    = LIVE_COVER_DEFAULT;
 static int32_t s_auto_cover    = 1; /* auto extract first frame with native Playback Save Frame */
+static int32_t s_live_defer   = 0; /* 0 = compose right after shot, 1 = defer to batch menu action */
 static int32_t s_apple_heic    = 1; /* Apple still format: 1=HEIC(默认) 0=JPG */
 static int32_t s_android_heic  = 0; /* Android still format: 1=HEIC 0=JPG(默认) */
 static int32_t s_paused        = 0;
@@ -4853,6 +4974,38 @@ static void live_journal_clear(void) {
     if (s_live_kv == S5_KV_INVALID_HANDLE || !s_api || !s_api->kv_del) return;
     if (s_api->kv_del(s_live_kv, "job") == 0 && s_api->kv_flush)
         (void)s_api->kv_flush();
+}
+
+/* Direct-to-LIVE writes can leave a partially written final file after power loss.
+ * seq + platform deterministically define every candidate output name -> unlink them
+ * when the journal is dropped without a successful conversion (e.g. src missing). */
+static void live_cleanup_expected(uint32_t seq, uint32_t fmt, char drv)
+{
+    if (!s_api || !s_api->file_unlink) return;
+    char stem[24], path[PATH_CAP];
+    uint32_t sp;
+    if (fmt != LIVE_PLAT_ANDROID) {                     /* Apple (or Both) */
+        sp = 0u;
+        ff_strcat(stem, &sp, sizeof(stem), "L");
+        ff_strcat_u32_pad(stem, &sp, sizeof(stem), seq % 10000000u, 7u);
+        path_build_out(drv, "LIVE", stem, ".JPG",  path, sizeof(path)); (void)s_api->file_unlink(path);
+        path_build_out(drv, "LIVE", stem, ".HEIC", path, sizeof(path)); (void)s_api->file_unlink(path);
+        path_build_out(drv, "LIVE", stem, ".MOV",  path, sizeof(path)); (void)s_api->file_unlink(path);
+    }
+    if (fmt != LIVE_PLAT_APPLE) {                       /* Android (or Both) */
+        sp = 0u;
+        ff_strcat(stem, &sp, sizeof(stem), "MVIMG_");
+        ff_strcat_u32_pad(stem, &sp, sizeof(stem), seq % 10000u, 4u);
+        ff_strcat(stem, &sp, sizeof(stem), ".MP");
+        path_build_out(drv, "LIVE", stem, ".JPG",  path, sizeof(path)); (void)s_api->file_unlink(path);
+        path_build_out(drv, "LIVE", stem, ".HEIC", path, sizeof(path)); (void)s_api->file_unlink(path);
+        sp = 0u;
+        ff_strcat(stem, &sp, sizeof(stem), "MV_");
+        ff_strcat_u32_pad(stem, &sp, sizeof(stem), seq % 1000u, 3u);
+        ff_strcat(stem, &sp, sizeof(stem), "MP");
+        path_build_out(drv, "LIVE", stem, ".JPG",  path, sizeof(path)); (void)s_api->file_unlink(path);
+        path_build_out(drv, "LIVE", stem, ".HEIC", path, sizeof(path)); (void)s_api->file_unlink(path);
+    }
 }
 
 static uint32_t queue_count(void) {
@@ -5140,6 +5293,9 @@ static uint32_t s_hd_out_info[96] __attribute__((aligned(8)));
 static uint32_t s_hd_cb[2]        __attribute__((aligned(8)));
 static uint8_t  s_hd_lut_y[256], s_hd_lut_c[256];
 static volatile uint32_t s_hd_arm, s_hd_taken, s_hd_pending;
+static volatile uint32_t s_tm[16];   /* phase timestamps (fmt_tick_ms) for speed measurements */
+static volatile uint32_t s_bd[8];      /* batch-live debug */
+static void resolve_video_path(const FmtIo *io, char *path, uint32_t cap);
 static volatile uint32_t s_hd_hits, s_hd_src_pa, s_hd_src_stride, s_hd_in_ok, s_hd_in_nz;
 static volatile uint32_t s_hd_cb_done, s_hd_cb_msg0, s_hd_cb_msg1, s_hd_cb_count;
 static volatile uint32_t s_hd_trial_idx, s_hd_win_idx = 0xFFFFFFFFu;
@@ -5389,6 +5545,7 @@ static void hd_save_prep10(void)
 static void hd_decode_run(void)
 {
     uint32_t wr = 0xFFFFFFFFu;
+    s_tm[8] = fmt_tick_ms();
 
     for (uint32_t w = 0u; w < 200u && *(const volatile uint8_t *)(uintptr_t)ADDR_MOVIE_REC_FLAG != 0u; ++w)
         s_api->yield_ms(25u);
@@ -5434,6 +5591,7 @@ static void hd_decode_run(void)
     if (!s_hd_out) goto fail;
     if (!s_hd_in_ok || !s_hd_in) goto fail;
 
+    s_tm[9] = fmt_tick_ms();
     s_hd_win_idx = 0xFFFFFFFFu;
     for (uint32_t idx = 0u; idx < HD_NTRIAL; ++idx) {
         uint32_t rc = 13u;
@@ -5469,6 +5627,7 @@ static void hd_decode_run(void)
         if (s_hd_cb_msg1 == 0x2Du && s_hd_out_info[1] == 0u) { s_hd_win_idx = idx; break; }
     }
     if (s_hd_win_idx == 0xFFFFFFFFu) goto fail;
+    s_tm[10] = fmt_tick_ms();
     for (uint32_t k = 0u; k < 16u; ++k) s_hd_win_info[k] = s_hd_out_info[k];
     if (k_hd_trials[s_hd_win_idx].ofmt == 0x0A31u) hd_save_prep10(); else hd_save_prep();
     if (s_hd_in && s_api->heap_free) { s_api->heap_free(s_hd_in); s_hd_in = 0; }
@@ -5478,6 +5637,7 @@ static void hd_decode_run(void)
                                      HD_OUT_W, HD_OUT_H, HD_OUT_W, HD_OUT_W,
                                      s_hd_jpg, HD_JPG_ALLOC, HD_JPG_QUALITY);
     if (s_hd_jpg_size == 0u) goto fail;
+    s_tm[11] = fmt_tick_ms();
 
     {
         char drv = path_drive_letter(s_hd_vid);
@@ -5497,6 +5657,7 @@ static void hd_decode_run(void)
     }
 
 fail:
+    s_tm[12] = fmt_tick_ms();
     if (s_hd_jpg && s_api->heap_free) { s_api->heap_free(s_hd_jpg); s_hd_jpg = 0; }
     if (s_hd_out) {
         if (s_hd_out_h) { (void)((int32_t (*)(uint32_t))(uintptr_t)0x067E2F41u)(s_hd_out_h); s_hd_out_h = 0; }
@@ -5507,6 +5668,147 @@ fail:
     s_hd_in_ok = 0u;
     s_hd_arm = 0u;
     s_hd_taken = 0u;
+}
+
+/* ---- Deferred ("batch later") composition -----------------------------------------
+ * When "合成时机 = 稍后批量合成" (s_live_defer=1, only meaningful with s_auto_cover=1):
+ *   - at recording end the captured compressed frame (6.14 MB) is written to
+ *     A:\LTMP\<stem>.FR1 and an item {src,frame} is stored in the plugin KV;
+ *   - the Luminol action "批量合成实况" (JOB_BATCH_LIVE) drains the list: loads the
+ *     FR1, runs the same headless decode -> JPEG -> JOB_LIVE_PAIR as the auto path.
+ * Survives reboots (KV + SD file). ---- */
+#define LPH_PEND_MAX 4u
+typedef struct { char src[PATH_CAP]; char frame[PATH_CAP]; } LphPendItem;
+
+static void live_pend_key(int i, char *k) { k[0]='p'; k[1]=(char)('0'+i); k[2]='\0'; }
+
+static int live_pend_get(int i, LphPendItem *it)
+{
+    char k[4]; uint32_t got=0u;
+    if (s_live_kv == S5_KV_INVALID_HANDLE || !s_api || !s_api->kv_get_blob) return 0;
+    live_pend_key(i, k);
+    if (s_api->kv_get_blob(s_live_kv, k, it, (uint32_t)sizeof(*it), &got) != 0 ||
+        got != (uint32_t)sizeof(*it) || !it->src[0] || !it->frame[0]) return 0;
+    return 1;
+}
+
+static int live_pend_add(const char *src, const char *frame)
+{
+    LphPendItem it;
+    if (s_live_kv == S5_KV_INVALID_HANDLE || !s_api || !s_api->kv_set_blob) return -1;
+    for (int i = 0; i < (int)LPH_PEND_MAX; ++i) {
+        if (!live_pend_get(i, &it)) {
+            char k[4]; live_pend_key(i, k);
+            ff_memset(&it, 0, sizeof(it));
+            ff_strcpy(it.src, src, sizeof(it.src));
+            ff_strcpy(it.frame, frame, sizeof(it.frame));
+            if (s_api->kv_set_blob(s_live_kv, k, &it, (uint32_t)sizeof(it)) == 0) {
+                if (s_api->kv_flush) s_api->kv_flush();
+                return i;
+            }
+            return -1;
+        }
+    }
+    return -1;
+}
+
+static void live_pend_del(int i)
+{
+    char k[4]; live_pend_key(i, k);
+    if (s_live_kv != S5_KV_INVALID_HANDLE && s_api && s_api->kv_del) {
+        if (s_api->kv_del(s_live_kv, k) == 0 && s_api->kv_flush) s_api->kv_flush();
+    }
+}
+
+/* Deferred save at recording end: persist the 6.14 MB compressed frame. */
+static void hd_defer_save(void)
+{
+    if (!s_api || !s_hd_in_ok || !s_hd_in) { hd_decode_run(); return; }
+    char stem[16], path[PATH_CAP];
+    path_extract_stem(s_hd_vid, stem, sizeof(stem));
+    path_build_out(path_drive_letter(s_hd_vid), "LTMP", stem, ".FR1", path, sizeof(path));
+    uint32_t wr = 0xFFFFFFFFu;
+    for (uint32_t t = 0u; t < 50u; ++t) {
+        wr = (uint32_t)s_api->file_write_all(path, s_hd_in, HD_IN_BYTES);
+        if (wr == 0u) break;
+        s_api->yield_ms(100u);
+    }
+    if (wr == 0u) {
+        if (live_pend_add(s_hd_vid, path) >= 0)
+            ff_strcpy(s_last_result, "实况已暂存，待批量合成", sizeof(s_last_result));
+        else {
+            (void)s_api->file_unlink(path);
+            ff_strcpy(s_last_result, "暂存列表已满", sizeof(s_last_result));
+        }
+    } else {
+        ff_strcpy(s_last_result, "暂存首帧失败", sizeof(s_last_result));
+    }
+    if (s_hd_in && s_api->heap_free) { s_api->heap_free(s_hd_in); s_hd_in = 0; }
+    s_hd_in_ok = 0u; s_hd_arm = 0u; s_hd_taken = 0u;
+}
+
+/* Batch action body (runs on the worker task through JOB_BATCH_LIVE). */
+static void live_batch_run(void)
+{
+    uint32_t n_ok = 0u, n_all = 0u, n_fail = 0u;
+    s_bd[0] = 0u;
+    for (int i = 0; i < (int)LPH_PEND_MAX; ++i) {
+        LphPendItem it;
+        if (!live_pend_get(i, &it)) continue;
+        n_all++;
+        s_bd[0] = 1u;
+        /* the stored src may be the recorder temp name (.mvd/.mdt) -> resolve to final .MOV */
+        resolve_video_path(&s_s5_io, it.src, sizeof(it.src));
+        if (!live_file_ok(it.src) || !live_file_ok(it.frame)) {
+            s_bd[0] = 2u;
+            if (s_api->file_unlink) (void)s_api->file_unlink(it.frame);
+            live_pend_del(i);
+            continue;
+        }
+        if (!s_hd_in) s_hd_in = (uint8_t *)s_api->heap_alloc(HD_IN_BYTES, 128u);
+        if (!s_hd_in) { n_fail++; s_bd[0] = 3u; break; }
+        {
+            void *h = s_s5_io.open_r(it.frame);
+            uint32_t got = 0u;
+            if (h) { got = s_s5_io.read(h, s_hd_in, HD_IN_BYTES); s_s5_io.close(h); }
+            s_bd[1] = got;
+            if (got != HD_IN_BYTES) {
+                s_bd[0] = 4u;
+                if (s_api->file_unlink) (void)s_api->file_unlink(it.frame);
+                live_pend_del(i);
+                continue;
+            }
+        }
+        s_hd_in_ok = 1u;
+        s_hd_src_stride = 0x1900u;
+        ff_strcpy(s_hd_vid, it.src, sizeof(s_hd_vid));
+        s_hd_win_idx = 0xFFFFFFFFu;
+        s_hd_wr_rc = 0xFFFFFFFFu;
+        hd_decode_run();
+        s_bd[2] = s_hd_win_idx;
+        s_bd[3] = s_hd_jpg_size;
+        s_bd[4] = s_hd_wr_rc;
+        if (s_hd_win_idx != 0xFFFFFFFFu && s_hd_wr_rc == 0u) {
+            s_bd[0] = 5u;
+            n_ok++;
+            if (s_api->file_unlink) (void)s_api->file_unlink(it.frame);
+            live_pend_del(i);
+        } else {
+            s_bd[0] = 6u;
+            n_fail++;
+        }
+    }
+    {
+        uint32_t pos = 0u;
+        if (n_all == 0u) ff_strcpy(s_last_result, "没有待合成的实况", sizeof(s_last_result));
+        else {
+            ff_strcat(s_last_result, &pos, sizeof(s_last_result), "批量实况 成功");
+            ff_strcat_u32(s_last_result, &pos, sizeof(s_last_result), n_ok);
+            ff_strcat(s_last_result, &pos, sizeof(s_last_result), "/");
+            ff_strcat_u32(s_last_result, &pos, sizeof(s_last_result), n_all);
+            if (n_fail) { ff_strcat(s_last_result, &pos, sizeof(s_last_result), " 失败"); ff_strcat_u32(s_last_result, &pos, sizeof(s_last_result), n_fail); }
+        }
+    }
 }
 
 /* Debug-only directory snapshot of A:\LIVE (readable via DevLink OP_MEM_READ + nm). */
@@ -6176,6 +6478,12 @@ static void execute_job(const FmtJob *job) {
         ff_strcpy(s_hud_done_msg, s_last_result, sizeof(s_hud_done_msg));
         return;
     }
+    if (job->type == JOB_BATCH_LIVE) {
+        fmt_set_progress(2u);
+        live_batch_run();
+        ff_strcpy(s_hud_done_msg, s_last_result, sizeof(s_hud_done_msg));
+        return;
+    }
 
     char drv = (job->drv != 0xFFFFFFFFu) ? drv_handle_to_letter(job->drv) : path_drive_letter(job->src);
     /* Ensure job->src uses the exact resolved drive letter A: or B: */
@@ -6266,13 +6574,18 @@ static void execute_job(const FmtJob *job) {
         uint32_t seq = live_source_seq(src_path);
         live_journal_save(src_path, used_cover);
         fmt_set_progress(15u);
-        int rc = fmt_convert_video_live(&s_s5_io, src_path, explicit_cov, fallback_cov,
+        s_tm[0] = fmt_tick_ms();
+        int cache_ok = vio_cache_load(src_path);
+        s_tm[1] = fmt_tick_ms();
+        int rc = fmt_convert_video_live(cache_ok ? &s_vio : &s_s5_io, src_path, explicit_cov, fallback_cov,
                                         s_live_platform, seq, actual, sizeof(actual),
                                         s_apple_heic, s_android_heic);
-        if (rc == 0)
-            rc = live_commit_outputs(src_path, s_live_platform, seq, actual,
-                                     s_apple_heic);
-        /* Keep the journal on failure: the next boot retries and overwrites any partial result. */
+        s_tm[2] = fmt_tick_ms();
+        vio_cache_release();
+        s_tm[3] = fmt_tick_ms();
+        /* Direct-to-LIVE (no LTMP -> LIVE copy): out is already the final name.
+         * Journal stays on failure: next boot re-queues and overwrites any partial result. */
+        if (rc == 0 && !live_file_ok(actual)) rc = -31;
         if (rc == 0) live_journal_clear();
         fmt_set_progress(100u);
         if (rc == 0) {
@@ -6589,7 +6902,8 @@ static void fmt_worker_entry(uint32_t exinf) {
         if (s_hd_pending && s_q_head == s_q_tail && !s_busy) {
             s_hd_pending = 0u;
             s_busy = 1u;
-            hd_decode_run();   /* blocking is fine on this uITRON worker (16 KiB stack) */
+            if (s_auto_cover && s_live_defer) hd_defer_save();   /* keep frame for batch */
+            else hd_decode_run();   /* blocking is fine on this uITRON worker (16 KiB stack) */
             s_busy = 0u;
             continue;
         }
@@ -7113,6 +7427,7 @@ static void fmt_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
         else if (jt == JOB_SCAN_SD) rows = ROWS_SCAN;
         else if (jt == JOB_BATCH_IMGS) rows = ROWS_BATCH;
         else if (jt == JOB_LIVE_AUTO || jt == JOB_LIVE_PAIR || jt == JOB_LIVE_MANUAL) rows = ROWS_LIVE;
+        else if (jt == JOB_BATCH_LIVE) rows = ROWS_LIVE;
     }
     uint32_t rim_col  = (s_play_warn_ticks > 0u) ? 0xFDBA74EEu : 0xFEF08AEEu;
     uint32_t fill_col = (s_play_warn_ticks > 0u) ? 0xF97316FFu : 0xFACC15FFu;
@@ -7218,6 +7533,17 @@ static void    ff_set_plat(void *ctx, int32_t v) {
     if (v < 0) v = 0;
     *(int32_t *)ctx = v;
 }
+/* "合成时机" is only controllable while 自动取第一帧做封面 is ON. */
+static void ff_set_synth_when(void *ctx, int32_t v) {
+    if (!s_auto_cover) {
+        if (s_api && s_api->ui_toast) s_api->ui_toast("请先开启「自动取第一帧做封面」", 1800u);
+        return;
+    }
+    if (v < 0 || v > 1) v = 0;
+    *(int32_t *)ctx = v;
+}
+__attribute__((unused)) static void ff_set_live_defer(void *ctx, int32_t v) { *(int32_t *)ctx = v ? 1 : 0; }
+
 static int liveph_live_key_toggle(void *ctx, const S5KeyEvent *ev) {
     (void)ctx;
     if (!ev || !(ev->ev_flags & S5_KEY_EV_PRESS)) return S5_KEY_PASS;
@@ -7343,6 +7669,16 @@ static void ff_act_batch_imgs(void *ctx) {
     (void)ctx;
     fmt_ensure_worker();
     int ok = queue_push(JOB_BATCH_IMGS, 1u, s_drv_a, "", "");
+    if (s_api) {
+        if (ok) s_api->ui_toast(0, 0);
+        else    s_api->ui_toast("转换队列已满", 1600u);
+    }
+}
+
+static void ff_act_batch_live(void *ctx) {
+    (void)ctx;
+    fmt_ensure_worker();
+    int ok = queue_push(JOB_BATCH_LIVE, 1u, s_drv_a, "", "");
     if (s_api) {
         if (ok) s_api->ui_toast(0, 0);
         else    s_api->ui_toast("转换队列已满", 1600u);
@@ -7612,6 +7948,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         "iOS+安卓双输出",
     };
     static const char *const FMT_LABELS[2] = { "JPG", "HEIC" };
+    static const char *const SYNTH_LABELS[2] = { "拍完立即合成", "稍后批量合成" };
 
     static const S5UiItemSpec ctl_items[6] = {
         {
@@ -7661,7 +7998,7 @@ int s5_plugin_init(const S5CoreApi *api) {
     if (l2_live < 0) return -15;
     s_l2_live = l2_live;
 
-    static const S5UiItemSpec live_items[8] = {
+    static const S5UiItemSpec live_items[10] = {
         {
             .plugin_fourcc = FOURCC_FMTF, .item_id = 17u, .kind = S5_UI_INT,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE, .refresh_ms = 500u,
@@ -7713,8 +8050,20 @@ int s5_plugin_init(const S5CoreApi *api) {
             .enum_labels = FMT_LABELS, .enum_count = 2u,
             .ctx = &s_android_heic, .get_val = ff_get_i32, .set_val = ff_set_bool,
         },
+        {
+            .plugin_fourcc = FOURCC_FMTF, .item_id = 30u, .kind = S5_UI_ENUM,
+            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "合成时机",
+            .enum_labels = SYNTH_LABELS, .enum_count = 2u,
+            .ctx = &s_live_defer, .get_val = ff_get_i32, .set_val = ff_set_synth_when,
+        },
+        {
+            .plugin_fourcc = FOURCC_FMTF, .item_id = 31u, .kind = S5_UI_ACTION,
+            .label = "批量合成实况",
+            .on_action = ff_act_batch_live,
+        },
     };
-    for (uint32_t i = 0u; i < 8u; ++i) {
+    for (uint32_t i = 0u; i < 10u; ++i) {
         if (api->ui_register_item(l2_live, &live_items[i]) < 0) return -16;
     }
 
@@ -7845,8 +8194,11 @@ static void lph_v3_on_config_ready(const S5PluginCtx *ctx) {
         if (got != 0u) live_journal_clear();
         return;
     }
-    if (s_api->file_exists &&
-        (!s_api->file_exists(j.src) || !s_api->file_exists(j.cover))) {
+    /* recorder temp name (.mvd/.mdt -> .MOV) + LFN-safe existence check */
+    resolve_video_path(&s_s5_io, j.src, sizeof(j.src));
+    if (!live_file_ok(j.src) || !live_file_ok(j.cover)) {
+        /* src/cover gone: drop any deterministic final left by a direct-to-LIVE abort */
+        live_cleanup_expected(j.seq, j.fmt, path_drive_letter(j.src));
         live_journal_clear();
         return;
     }
