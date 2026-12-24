@@ -28,6 +28,7 @@
 #include "s5_plugin_abi.h"
 #endif
 #include "fmtfac_shell.h"
+#include "liveph_inc/jpeg_sw_impl.h"
 
 #define FOURCC_FMTF                 0x46544D46u /* "FMTF" */
 
@@ -4492,7 +4493,6 @@ static int32_t s_live_auto     = 0;
 static int32_t s_live_platform = LIVE_PLAT_BOTH;
 static int32_t s_live_cover    = LIVE_COVER_DEFAULT;
 static int32_t s_auto_cover    = 1; /* auto extract first frame with native Playback Save Frame */
-static int32_t s_hq_apple      = 0; /* experimental first HEVC frame -> HEIC still (Apple) */
 static int32_t s_paused        = 0;
 static volatile uint8_t s_auto_cover_armed = 0u;
 static char     s_auto_cover_stem[16];
@@ -4931,6 +4931,378 @@ static void pending_clear_all(void) {
     s_pb_cur_stem[0] = '\0';
 }
 
+/* ============================ Headless Route-1 first-frame decode ============================
+ * Merge of the validated headless probe into the product plugin:
+ *   supplyVideoSource (0x077F7CA6) frame 0 -> heap copy -> async 0x065C6316
+ *   (video-pipe FBDC 0x8AB1, flags[6]=1, stride 0x1900) -> 0x0831 NV12
+ *   -> tv->full range compaction -> jpeg_sw -> standard product job (LTMP -> LIVE, same names).
+ *
+ * Hard rules (see livephoto-implementation-status.md):
+ *   - never write 0x08DAC0BC (shared 6-slot pool); never hook 0x06498810 / 5..6-arg validators
+ *   - never call 0x072E804C (still-pipe 0x8A71 -> 2000ms HW timeout, s_ourc==1)
+ *   - never run this blocking state machine on the UI thread (only on the uITRON worker task)
+ */
+#define VA_SUPPLY_VIDEO      0x077F7CA6u
+#define VA_HW_CONV_ASYNC     0x065C6316u
+#define HD_OUT_W             2880u
+#define HD_OUT_H             1920u
+#define HD_OUT_STRIDE        0x0B80u
+#define HD_OUT_Y_TIGHT       (HD_OUT_STRIDE * HD_OUT_H)
+#define HD_OUT_C_TIGHT       (HD_OUT_STRIDE * (HD_OUT_H / 2u))
+#define HD_OUT_Y_PAD100      (HD_OUT_STRIDE * (HD_OUT_H + 100u))
+#define HD_OUT_ALLOC_PREF    0x00890000u
+#define HD_OUT_ALLOC_MIN     0x00820000u
+#define HD_OUT_PACKED_BYTES  (HD_OUT_W * HD_OUT_H * 3u / 2u)
+#define HD_IN_BYTES          (0x1900u * 960u)
+#define HD_NTRIAL            5u
+#define HD_JPG_ALLOC         0x00300000u
+#define HD_JPG_QUALITY       96u
+
+typedef struct { uint16_t in_fmt, d8, sw, sh, cw, ch, e4; uint32_t stride_override; } HdTrial;
+static const HdTrial k_hd_trials[HD_NTRIAL] = {
+    { 0x8AB1u, 0xFFu, 2880u, 1920u, 2880u, 1920u, 0u, 0u      },
+    { 0x8AB1u, 0x09u, 2880u, 1920u, 2880u, 1920u, 1u, 0u      },
+    { 0x88B1u, 0xFFu, 2880u, 1920u, 2880u, 1920u, 0u, 0u      },
+    { 0x8AB1u, 0xFFu, 2880u, 2160u, 2880u, 1920u, 0u, 0u      },
+    { 0x8AB1u, 0xFFu, 2880u, 1920u, 2880u, 1920u, 0u, 0x1680u },
+};
+
+static S5HookId s_id_svg = S5_HOOK_INVALID_ID;
+static uint32_t (*s_next_svg)(uint32_t, uint32_t, uint32_t, uint32_t);
+static uint8_t *s_hd_in, *s_hd_out, *s_hd_jpg;
+static uint32_t s_hd_out_size, s_hd_out_y_off;
+static uint8_t  s_hd_req[472]     __attribute__((aligned(8)));
+static uint32_t s_hd_out_info[96] __attribute__((aligned(8)));
+static uint32_t s_hd_cb[2]        __attribute__((aligned(8)));
+static uint8_t  s_hd_lut_y[256], s_hd_lut_c[256];
+static volatile uint32_t s_hd_arm, s_hd_taken, s_hd_pending;
+static volatile uint32_t s_hd_hits, s_hd_src_pa, s_hd_src_stride, s_hd_in_ok, s_hd_in_nz;
+static volatile uint32_t s_hd_cb_done, s_hd_cb_msg0, s_hd_cb_msg1, s_hd_cb_count;
+static volatile uint32_t s_hd_trial_idx, s_hd_win_idx = 0xFFFFFFFFu;
+static volatile uint32_t s_hd_out_info0, s_hd_out_info1, s_hd_out_stride;
+static volatile uint32_t s_hd_try_rc[HD_NTRIAL], s_hd_try_msg1[HD_NTRIAL];
+static volatile uint32_t s_hd_jpg_size, s_hd_wr_rc, s_hd_nz_y;
+static uint32_t s_hd_out_h;   /* official DRAM allocator handle (0 = heap_alloc path) */
+static volatile uint32_t s_hd_hs[16];   /* heap stats snapshot (diagnostic) */
+static volatile uint32_t s_hd_hs2[16];
+static volatile uint32_t s_wd_max, s_wd_tid, s_wd_cre, s_wd_aff, s_wd_sta;
+static volatile uint32_t s_wd_n, s_wd_gate;
+static volatile uint32_t s_wd_reuse;
+static char s_hd_vid[PATH_CAP];
+
+static void hd_dcache_inv(uint32_t a, uint32_t n)
+{
+    uint32_t v = a & ~31u;
+    uint32_t end = a + n;
+    for (; v < end; v += 32u)
+        __asm__ volatile("mcr p15, 0, %0, c7, c6, 1" :: "r"(v) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("isb" ::: "memory");
+}
+
+static void hd_dcache_clean(uint32_t a, uint32_t n)
+{
+    uint32_t v = a & ~31u;
+    uint32_t end = a + n;
+    for (; v < end; v += 32u)
+        __asm__ volatile("mcr p15, 0, %0, c7, c10, 1" :: "r"(v) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("isb" ::: "memory");
+}
+
+static void hd_zbytes(uint8_t *p, uint32_t n)
+{
+    for (uint32_t i = 0u; i < n; ++i) p[i] = 0u;
+}
+
+static inline void hd_put32(uint8_t *p, uint32_t off, uint32_t v)
+{
+    *(uint32_t *)(p + off) = v;
+}
+
+static inline void hd_put16(uint8_t *p, uint32_t off, uint16_t v)
+{
+    *(uint16_t *)(p + off) = v;
+}
+
+static void hd_conv_cb(void *ctx, const uint32_t *msg)
+{
+    (void)ctx;
+    if (msg) { s_hd_cb_msg0 = msg[0]; s_hd_cb_msg1 = msg[1]; }
+    else { s_hd_cb_msg0 = 0xDEADBEEFu; s_hd_cb_msg1 = 0xDEADBEEFu; }
+    s_hd_cb_count++;
+    __asm__ volatile("dmb sy" ::: "memory");
+    s_hd_cb_done = 1u;
+}
+
+static uint32_t hook_svg(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3)
+{
+    if (s_hd_arm && !s_hd_taken && s_live_auto && !s_paused) {
+        s_hd_hits++;
+        if (r1 >= 0x06000000u && r1 < 0x40000000u) {
+            uint32_t ep = *(volatile uint32_t *)(uintptr_t)(r1 + 4u);
+            if (ep >= 0x06000000u && ep < 0x40000000u) {
+                uint32_t pa = *(volatile uint32_t *)(uintptr_t)ep;
+                uint32_t st = *(volatile uint32_t *)(uintptr_t)(ep + 4u);
+                s_hd_src_pa = pa;
+                s_hd_src_stride = st;
+                s_hd_taken = 1u;
+                if (pa >= 0x06000000u && pa < 0x40000000u) {
+                    if (!s_hd_in && s_api && s_api->heap_alloc)
+                        s_hd_in = (uint8_t *)s_api->heap_alloc(HD_IN_BYTES, 128u);
+                    if (s_hd_in) {
+                        hd_dcache_inv(pa, HD_IN_BYTES);
+                        uint32_t *dst = (uint32_t *)(uintptr_t)s_hd_in;
+                        const volatile uint32_t *src = (const volatile uint32_t *)(uintptr_t)pa;
+                        uint32_t nw = HD_IN_BYTES / 4u, nz = 0u;
+                        for (uint32_t i = 0u; i < nw; ++i) {
+                            uint32_t v = src[i];
+                            dst[i] = v;
+                            if (v) nz++;
+                        }
+                        hd_dcache_clean((uint32_t)(uintptr_t)s_hd_in, HD_IN_BYTES);
+                        s_hd_in_nz = nz;
+                        s_hd_in_ok = 1u;
+                    }
+                }
+            }
+        }
+    }
+    return s_next_svg ? s_next_svg(r0, r1, r2, r3) : 0u;
+}
+
+static void hd_build_req(const HdTrial *t)
+{
+    uint32_t in_pa = s_hd_in_ok ? (uint32_t)(uintptr_t)s_hd_in : s_hd_src_pa;
+    uint32_t stride = t->stride_override ? t->stride_override
+                    : (s_hd_src_stride ? s_hd_src_stride : 0x1900u);
+
+    hd_zbytes(s_hd_req, (uint32_t)sizeof(s_hd_req));
+    hd_zbytes((uint8_t *)s_hd_out_info, (uint32_t)sizeof(s_hd_out_info));
+
+    hd_put32(s_hd_req, 0x00u, 0u);
+    hd_put16(s_hd_req, 0x20u, t->in_fmt);
+    hd_put32(s_hd_req, 0x24u, in_pa);
+    hd_put32(s_hd_req, 0x34u, t->sw);
+    hd_put32(s_hd_req, 0x38u, t->sh);
+    hd_put32(s_hd_req, 0x3Cu, t->cw);
+    hd_put32(s_hd_req, 0x40u, t->ch);
+    hd_put32(s_hd_req, 0x44u, stride);
+    hd_put32(s_hd_req, 0x54u, 0u);
+    hd_put32(s_hd_req, 0x58u, 0u);
+    hd_put32(s_hd_req, 0x5Cu, 3u);
+    hd_put16(s_hd_req, 0x60u, 0x0831u);
+    hd_put32(s_hd_req, 0x64u, (uint32_t)(uintptr_t)s_hd_out);
+    hd_put32(s_hd_req, 0x68u, (uint32_t)(uintptr_t)s_hd_out + s_hd_out_y_off);
+    hd_put32(s_hd_req, 0x74u, HD_OUT_W);
+    hd_put32(s_hd_req, 0x78u, HD_OUT_H);
+    hd_put32(s_hd_req, 0x7Cu, HD_OUT_W);
+    hd_put32(s_hd_req, 0x80u, HD_OUT_H);
+    s_hd_req[0x84u] = 0u;
+    hd_put16(s_hd_req, 0x88u, 0u);
+    hd_put16(s_hd_req, 0xB0u, 0u);
+    s_hd_req[0xD8u] = (uint8_t)t->d8;
+    hd_put32(s_hd_req, 0xDCu, 0u);
+    hd_put32(s_hd_req, 0xE0u, 0u);
+    s_hd_req[0xE4u] = (uint8_t)t->e4;
+    hd_put16(s_hd_req, 0xE6u, t->e4);
+    hd_put16(s_hd_req, 0xE8u, t->e4);
+    hd_put32(s_hd_req, 0x1BCu, 2u); hd_put32(s_hd_req, 0x1C0u, 0u);
+    hd_put32(s_hd_req, 0x1C4u, 2u); hd_put32(s_hd_req, 0x1C8u, 0u);
+    hd_put32(s_hd_req, 0x1CCu, 2u); hd_put32(s_hd_req, 0x1D0u, 0u);
+    hd_put32(s_hd_req, 0x1D4u, 16u);
+    s_hd_cb[0] = 0u;
+    s_hd_cb[1] = ((uint32_t)(uintptr_t)hd_conv_cb) | 1u;
+}
+
+static void hd_build_luts(void)
+{
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        int32_t v = (int32_t)i;
+        int32_t yy = (v - 16) * 255 / 219;
+        int32_t cc = (v - 128) * 255 / 224 + 128;
+        if (yy < 0) yy = 0;
+        if (yy > 255) yy = 255;
+        if (cc < 0) cc = 0;
+        if (cc > 255) cc = 255;
+        s_hd_lut_y[i] = (uint8_t)yy;
+        s_hd_lut_c[i] = (uint8_t)cc;
+    }
+}
+
+static void hd_save_prep(void)
+{
+    hd_dcache_inv((uint32_t)(uintptr_t)s_hd_out, s_hd_out_size);
+
+    uint32_t nz_y = 0u;
+    const uint8_t *y_src = s_hd_out;
+    const uint8_t *c_src = s_hd_out + s_hd_out_y_off;
+    for (uint32_t i = 0u; i < HD_OUT_Y_TIGHT; ++i)
+        if (y_src[i]) nz_y++;
+    s_hd_nz_y = nz_y;
+
+    hd_build_luts();
+    uint8_t *dst = s_hd_out;
+    for (uint32_t row = 0u; row < HD_OUT_H; ++row) {
+        const uint8_t *src_row = y_src + row * HD_OUT_STRIDE;
+        uint8_t *dst_row = dst + row * HD_OUT_W;
+        for (uint32_t x = 0u; x < HD_OUT_W; ++x) dst_row[x] = s_hd_lut_y[src_row[x]];
+    }
+    uint8_t *c_dst = dst + HD_OUT_W * HD_OUT_H;
+    for (uint32_t row = 0u; row < (HD_OUT_H / 2u); ++row) {
+        const uint8_t *src_row = c_src + row * HD_OUT_STRIDE;
+        uint8_t *dst_row = c_dst + row * HD_OUT_W;
+        for (uint32_t x = 0u; x < HD_OUT_W; ++x) dst_row[x] = s_hd_lut_c[(uint8_t)(src_row[x] ^ 0x80u)];
+    }
+}
+
+static void hd_decode_run(void)
+{
+    uint32_t wr = 0xFFFFFFFFu;
+
+    for (uint32_t w = 0u; w < 200u && *(const volatile uint8_t *)(uintptr_t)ADDR_MOVIE_REC_FLAG != 0u; ++w)
+        s_api->yield_ms(25u);
+    s_api->yield_ms(500u);
+
+    /* The 16 MiB heap has only ~8.4 MiB contiguous free while the 6.14 MiB input copy
+     * is alive (need 0x816000 for the NV12 out).  Free the two thumbnail RGBA buffers
+     * (2 x 113,152 B, unused in LiveView) to make room; they lazily re-alloc later. */
+    if (s_vid_rgba && s_api->heap_free) { s_api->heap_free(s_vid_rgba); s_vid_rgba = 0; }
+    if (s_cov_rgba && s_api->heap_free) { s_api->heap_free(s_cov_rgba); s_cov_rgba = 0; }
+    s_thumb_ready = 0u;
+    s_cov_thumb_ok = 0u;
+
+    if (s_api->heap_get_stats) s_api->heap_get_stats((S5HeapStats *)s_hd_hs2);
+    if (!s_hd_out) {
+        /* The 16 MiB managed heap only leaves ~8.4 MiB contiguous while the 6.14 MiB
+         * input copy lives (need 0x816000).  Allocate the 8.5 MiB NV12 out straight
+         * from Panasonic's official 1.75 GiB Bank-0 DRAM allocator instead. */
+        uint32_t hh = ((uint32_t (*)(uint32_t, uint32_t, uint32_t))(uintptr_t)0x067E2E81u)(
+                          HD_OUT_ALLOC_PREF, 1u, 0u);
+        if (hh) {
+            uint32_t ba = ((uint32_t (*)(uint32_t))(uintptr_t)0x067E30C9u)(hh);
+            uint32_t sz = ((uint32_t (*)(uint32_t))(uintptr_t)0x067E310Du)(hh);
+            if (ba >= 0x06000000u && ba < 0x40000000u && sz >= HD_OUT_ALLOC_MIN) {
+                s_hd_out = (uint8_t *)(uintptr_t)ba;
+                s_hd_out_h = hh;
+                s_hd_out_size = sz;
+                s_hd_out_y_off = (sz >= HD_OUT_Y_PAD100 + HD_OUT_C_TIGHT) ? HD_OUT_Y_PAD100 : HD_OUT_Y_TIGHT;
+            } else {
+                (void)((int32_t (*)(uint32_t))(uintptr_t)0x067E2F41u)(hh);
+            }
+        }
+    }
+    if (!s_hd_out) {
+        s_hd_out = (uint8_t *)s_api->heap_alloc(HD_OUT_ALLOC_PREF, 128u);
+        if (s_hd_out) { s_hd_out_size = HD_OUT_ALLOC_PREF; s_hd_out_y_off = HD_OUT_Y_PAD100; }
+        else {
+            s_hd_out = (uint8_t *)s_api->heap_alloc(HD_OUT_ALLOC_MIN, 128u);
+            if (s_hd_out) { s_hd_out_size = HD_OUT_ALLOC_MIN; s_hd_out_y_off = HD_OUT_Y_TIGHT; }
+        }
+    }
+    if (s_api->heap_get_stats) s_api->heap_get_stats((S5HeapStats *)s_hd_hs);
+    if (!s_hd_out) goto fail;
+    if (!s_hd_in_ok || !s_hd_in) goto fail;
+
+    s_hd_win_idx = 0xFFFFFFFFu;
+    for (uint32_t idx = 0u; idx < HD_NTRIAL; ++idx) {
+        uint32_t rc = 13u;
+        for (uint32_t b = 0u; b < 20u && rc == 13u; ++b) {
+            uint32_t *zp = (uint32_t *)(uintptr_t)s_hd_out;
+            uint32_t nw = s_hd_out_size / 4u;
+            for (uint32_t z = 0u; z < nw; ++z) zp[z] = 0u;
+            hd_dcache_clean((uint32_t)(uintptr_t)s_hd_out, s_hd_out_size);
+            hd_build_req(&k_hd_trials[idx]);
+            s_hd_cb_done = 0u;
+            s_hd_cb_msg0 = 0u;
+            s_hd_cb_msg1 = 0u;
+            __asm__ volatile("dmb sy" ::: "memory");
+            rc = ((uint32_t (*)(const void *, void *, const void *))(uintptr_t)(VA_HW_CONV_ASYNC | 1u))(
+                s_hd_req, s_hd_out_info, s_hd_cb);
+            if (rc == 13u) s_api->yield_ms(50u);
+        }
+        s_hd_try_rc[idx] = rc;
+        s_hd_trial_idx = idx;
+        if (rc != 0u) continue;
+        {
+            uint32_t waited = 0u;
+            while (!s_hd_cb_done && waited < 3500u && !s_stopping) {
+                s_api->yield_ms(20u);
+                waited += 20u;
+            }
+        }
+        if (!s_hd_cb_done) goto fail;
+        s_hd_try_msg1[idx] = s_hd_cb_msg1;
+        s_hd_out_info0 = s_hd_out_info[0];
+        s_hd_out_info1 = s_hd_out_info[1];
+        s_hd_out_stride = s_hd_out_info[7];
+        if (s_hd_cb_msg1 == 0x2Du && s_hd_out_info[1] == 0u) { s_hd_win_idx = idx; break; }
+    }
+    if (s_hd_win_idx == 0xFFFFFFFFu) goto fail;
+
+    hd_save_prep();
+    if (s_hd_in && s_api->heap_free) { s_api->heap_free(s_hd_in); s_hd_in = 0; }
+    if (!s_hd_jpg) s_hd_jpg = (uint8_t *)s_api->heap_alloc(HD_JPG_ALLOC, 128u);
+    if (!s_hd_jpg) goto fail;
+    s_hd_jpg_size = jpeg_encode_nv12(s_hd_out, s_hd_out + HD_OUT_W * HD_OUT_H,
+                                     HD_OUT_W, HD_OUT_H, HD_OUT_W, HD_OUT_W,
+                                     s_hd_jpg, HD_JPG_ALLOC, HD_JPG_QUALITY);
+    if (s_hd_jpg_size == 0u) goto fail;
+
+    {
+        char drv = path_drive_letter(s_hd_vid);
+        char dir[32], cov[PATH_CAP];
+        path_build_dir(drv, "LTMP", dir, sizeof(dir));
+        s_s5_io.mkdir_p(dir);
+        path_build_out(drv, "LTMP", "HDCV0001", ".JPG", cov, sizeof(cov));
+        for (uint32_t t = 0u; t < 100u; ++t) {
+            wr = (uint32_t)s_api->file_write_all(cov, s_hd_jpg, s_hd_jpg_size);
+            if (wr == 0u) break;
+            s_api->yield_ms(50u);
+        }
+        s_hd_wr_rc = wr;
+        if (wr == 0u) {
+            (void)queue_push(JOB_LIVE_PAIR, 0u, 0xFFFFFFFFu, s_hd_vid, cov);
+        }
+    }
+
+fail:
+    if (s_hd_jpg && s_api->heap_free) { s_api->heap_free(s_hd_jpg); s_hd_jpg = 0; }
+    if (s_hd_out) {
+        if (s_hd_out_h) { (void)((int32_t (*)(uint32_t))(uintptr_t)0x067E2F41u)(s_hd_out_h); s_hd_out_h = 0; }
+        else if (s_api->heap_free) s_api->heap_free(s_hd_out);
+        s_hd_out = 0; s_hd_out_size = 0u;
+    }
+    if (s_hd_in && s_api->heap_free) { s_api->heap_free(s_hd_in); s_hd_in = 0; }
+    s_hd_in_ok = 0u;
+    s_hd_arm = 0u;
+    s_hd_taken = 0u;
+}
+
+/* Debug-only directory snapshot of A:\LIVE (readable via DevLink OP_MEM_READ + nm). */
+static volatile char     s_dbg_ls_name[24][40];
+static volatile uint32_t s_dbg_ls_size[24];
+static uint32_t s_dbg_ls_cnt;
+static int dbg_ls_cb(const S5DirEntry *e, void *ctx)
+{
+    (void)ctx;
+    if (!e || e->name[0] == '.') return 1;
+    if (s_dbg_ls_cnt >= 24u) return 0;
+    {
+        uint32_t i = 0u;
+        for (; i < 39u && e->name[i]; ++i) s_dbg_ls_name[s_dbg_ls_cnt][i] = e->name[i];
+        s_dbg_ls_name[s_dbg_ls_cnt][i] = '\0';
+        s_dbg_ls_size[s_dbg_ls_cnt] = (uint32_t)e->size;
+        s_dbg_ls_cnt++;
+    }
+    return 1;
+}
+static void dbg_ls_run(void)
+{
+    s_dbg_ls_cnt = 0u;
+    if (s_api && s_api->dir_list) (void)s_api->dir_list("A:\\LIVE", dbg_ls_cb, 0);
+}
+
 __attribute__((unused))
 static void live_auto_cover_arm(const char *stem) {
     if (!s_auto_cover || !s_live_auto || s_paused || !stem || !stem[0]) return;
@@ -5007,6 +5379,8 @@ static void record_open_fd(uint32_t drv, uint32_t fd, const char *rel, uint32_t 
             s_yuv_probe_state = 0u; /* Arm 1x read-only .bss display-plane probe for this clip */
             __asm__ volatile("dmb" ::: "memory");
             s_rec_active     = 1u;
+            s_hd_arm         = 1u;   /* headless: capture frame 0 of THIS clip */
+            s_hd_taken       = 0u;
             if (s_api) {
                 if (s_hud_id >= 0) (void)s_api->ui_set_hud_visible(s_hud_id, 1);
                 s_api->fw_commit_ui();
@@ -5135,7 +5509,14 @@ static uint32_t hook_fs_close(uint32_t fd, uint32_t flags) {
                         ff_strcpy(s_last_live_stem, vstem, sizeof(s_last_live_stem));
                         if (s_live_cover == LIVE_COVER_PICK_FRAME) {
                             s_pick_stage = 0u;
-                            if (s_auto_cover && s_live_pre_cover_ready && s_live_pre_cover_path[0]) {
+                            if (s_auto_cover && s_hd_taken && s_hd_in_ok) {
+                                /* Headless path: frame 0 was copied from supplyVideoSource.
+                                 * Worker decodes 0x8AB1 -> NV12 -> JPEG, then pushes the normal
+                                 * JOB_LIVE_PAIR (same LTMP -> LIVE naming as the product). */
+                                ff_strcpy(s_hd_vid, s_close_tmp, PATH_CAP);
+                                s_hd_pending = 1u;
+                                ff_strcpy(s_last_result, "headless首帧待解码", sizeof(s_last_result));
+                            } else if (s_auto_cover && s_live_pre_cover_ready && s_live_pre_cover_path[0]) {
                                 /* Fast path: SHUTTER_FULL was captured before this clip started.
                                  * It is already a real still (JPEG or RW2 preview); skip Playback UI. */
                                 (void)queue_push(JOB_LIVE_PAIR, 0u, drv, s_close_tmp, s_live_pre_cover_path);
@@ -5657,10 +6038,10 @@ static void execute_job(const FmtJob *job) {
         fmt_set_progress(15u);
         int rc = fmt_convert_video_live(&s_s5_io, src_path, explicit_cov, fallback_cov,
                                         s_live_platform, seq, actual, sizeof(actual),
-                                        s_hq_apple ? 1 : 0);
+                                        s_auto_cover ? 1 : 0);
         if (rc == 0)
             rc = live_commit_outputs(src_path, s_live_platform, seq, actual,
-                                     s_hq_apple ? 1 : 0);
+                                     s_auto_cover ? 1 : 0);
         /* Keep the journal on failure: the next boot retries and overwrites any partial result. */
         if (rc == 0) live_journal_clear();
         fmt_set_progress(100u);
@@ -5670,6 +6051,7 @@ static void execute_job(const FmtJob *job) {
             ff_strcat(s_last_result, &pos, sizeof(s_last_result), "OK LIVE/");
             char bn[24]; path_basename(actual, bn, sizeof(bn));
             ff_strcat(s_last_result, &pos, sizeof(s_last_result), bn);
+            dbg_ls_run();
         } else {
             s_live_err++;
             if (rc == -2) {
@@ -5884,8 +6266,9 @@ static int liveph_rec_key_action(void *ctx, const S5KeyEvent *ev) {
         if (s_api && s_api->ui_toast) s_api->ui_toast("后台处理中，请稍后再拍", 1600u);
         return S5_KEY_CONSUME;
     }
-    s_live_pre_rec_req = 1u;
-    return S5_KEY_CONSUME;
+    /* Headless: no pre-shot. Pass REC through so the stock handler starts the
+     * 3 s clip directly; its frame 0 becomes the cover after recording stops. */
+    return S5_KEY_PASS;
 }
 
 static void live_pre_rec_run(void) {
@@ -5973,6 +6356,13 @@ static void fmt_worker_entry(uint32_t exinf) {
             live_pre_rec_run();
             continue;
         }
+        if (s_hd_pending && s_q_head == s_q_tail && !s_busy) {
+            s_hd_pending = 0u;
+            s_busy = 1u;
+            hd_decode_run();   /* blocking is fine on this uITRON worker (16 KiB stack) */
+            s_busy = 0u;
+            continue;
+        }
         if (s_auto_cover_armed && s_q_head == s_q_tail && !s_busy) {
             live_auto_cover_run();
             continue;
@@ -6051,6 +6441,7 @@ static volatile uint8_t s_worker_init_done = 0u;
 
 /* Always called on safe Core 0 UI thread (NEVER inside FS/recording hooks!) */
 static void fmt_ensure_worker(void) {
+    s_wd_n++;
     if (s_worker_init_done) return;
 
     /* Plant 64-byte stack-bottom canary */
@@ -6058,6 +6449,7 @@ static void fmt_ensure_worker(void) {
         s_worker_stk[i] = WORKER_CANARY;
 
     uint32_t max_tid = *(const volatile uint32_t *)(uintptr_t)ADDR_RTOS_MAX_TID;
+    s_wd_max = max_tid;
     if (max_tid < 16u || max_tid > 2048u) {
         s_worker_init_done = 1u; /* Skip in single-core mock/QEMU */
         return;
@@ -6068,6 +6460,7 @@ static void fmt_ensure_worker(void) {
     uint32_t now_tick = fmt_tick_ms();
     if (s_worker_try_tick && (now_tick - s_worker_try_tick) < 300u) return;
     s_worker_try_tick = now_tick;
+    s_wd_gate++;
     const volatile uint32_t *tcb_tbl = (const volatile uint32_t *)(uintptr_t)ADDR_RTOS_TCB_TBL;
 
     int32_t free_tid = -1;
@@ -6077,7 +6470,45 @@ static void fmt_ensure_worker(void) {
             break;
         }
     }
-    if (free_tid < 0) return;
+    s_wd_tid = (uint32_t)free_tid;
+    if (free_tid < 0) {
+        /* tcb_tbl entries are NEVER zeroed after a task exits; they still point at a
+         * dormant TCB. Reuse one created for THIS worker (same stack + plugin entry):
+         * the same trick s5_smp_pool.h uses after dram_sleep / same-address reload. */
+        for (int32_t tid = (int32_t)max_tid; tid >= 16; --tid) {
+            uint32_t tva = (uint32_t)(uintptr_t)tcb_tbl[tid - 1];
+            if (tva < 0x06000000u || tva >= 0x40000000u || (tva & 3u)) continue;
+            const volatile uint32_t *tcb = (const volatile uint32_t *)(uintptr_t)tva;
+            uint32_t tskstat = tcb[0xECu / 4u];
+            uint32_t tx_st   = tcb[0x30u / 4u];
+            uint32_t tx_susp = tcb[0x38u / 4u];
+            if (tskstat != 0x10u || tx_susp != 0u) continue;
+            if (!(tx_st == 1u || tx_st == 2u || tx_st == 3u)) continue;
+            if (tcb[0x14u / 4u] != (uint32_t)sizeof(s_worker_stk)) continue;
+            {
+                uint32_t ent = tcb[0xD8u / 4u] & ~1u;
+                if (ent < 0x07100000u || ent >= 0x07200000u) continue;
+                uint32_t stk = tcb[0x0Cu / 4u];
+                if (stk < 0x07100000u || stk >= 0x07200000u) continue;
+            }
+            /* bss layout shifts between builds: re-target the dormant TCB to THIS
+             * build's fmt_worker_entry and s_worker_stk before restarting it. */
+            {
+                volatile uint32_t *wt = (volatile uint32_t *)(uintptr_t)tva;
+                wt[0xD8u / 4u] = ((uint32_t)(uintptr_t)fmt_worker_entry) | 1u;
+                wt[0x0Cu / 4u] = (uint32_t)(uintptr_t)s_worker_stk;
+                wt[0x14u / 4u] = (uint32_t)sizeof(s_worker_stk);
+            }
+            s_wd_reuse = (uint32_t)tid;
+            s_worker_exited = 0u;
+            if (((rtos_sta_tsk_t)(uintptr_t)FN_STA_TSK)(tid, 0u) == 0) {
+                s_worker_tid = tid;
+                s_worker_init_done = 1u;
+            }
+            return;
+        }
+        return;
+    }
 
     S5Ctsk ctsk;
     ctsk.tskatr  = 0u;
@@ -6087,11 +6518,14 @@ static void fmt_ensure_worker(void) {
     ctsk.stksz   = sizeof(s_worker_stk);
     ctsk.stk     = s_worker_stk;
 
-    if (((rtos_cre_tsk_t)(uintptr_t)FN_CRE_TSK)(free_tid, &ctsk) != 0)
+    s_wd_cre = (uint32_t)((rtos_cre_tsk_t)(uintptr_t)FN_CRE_TSK)(free_tid, &ctsk);
+    if (s_wd_cre != 0u)
         return;
-    if (((rtos_set_aff_t)(uintptr_t)FN_SET_TSK_AFFINITY)(free_tid, 1u << 1) != 0)
+    s_wd_aff = (uint32_t)((rtos_set_aff_t)(uintptr_t)FN_SET_TSK_AFFINITY)(free_tid, 1u << 1);
+    if (s_wd_aff != 0u)
         return;
-    if (((rtos_sta_tsk_t)(uintptr_t)FN_STA_TSK)(free_tid, 0u) == 0) {
+    s_wd_sta = (uint32_t)((rtos_sta_tsk_t)(uintptr_t)FN_STA_TSK)(free_tid, 0u);
+    if (s_wd_sta == 0u) {
         s_worker_tid = free_tid;
         s_worker_init_done = 1u;
     }
@@ -6137,6 +6571,7 @@ static void fmt_hook_power_off(void) {
         if (s_id_open1     != S5_HOOK_INVALID_ID) { (void)s_api->hook_remove(s_id_open1);     s_id_open1     = S5_HOOK_INVALID_ID; }
         if (s_id_open2     != S5_HOOK_INVALID_ID) { (void)s_api->hook_remove(s_id_open2);     s_id_open2     = S5_HOOK_INVALID_ID; }
         if (s_id_close     != S5_HOOK_INVALID_ID) { (void)s_api->hook_remove(s_id_close);     s_id_close     = S5_HOOK_INVALID_ID; }
+        if (s_id_svg       != S5_HOOK_INVALID_ID) { (void)s_api->hook_remove(s_id_svg);       s_id_svg       = S5_HOOK_INVALID_ID; }
     }
     if (s_next_pwr) s_next_pwr();
 }
@@ -6475,6 +6910,7 @@ static int fmt_hud_key(void *ctx, uint32_t key) {
 static void liveph_live_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
     (void)ctx; (void)surf_h;
     if (!s_api || !s_live_auto || s_stopping) return;
+    if (!s_worker_init_done) fmt_ensure_worker();
     if (s_live_hud_shutter_req) {
         s_live_hud_shutter_req = 0u;
         live_phys_key_click(PHYS_BIT_SHUTTER_ANY, 300u);
@@ -6898,6 +7334,16 @@ int s5_plugin_init(const S5CoreApi *api) {
         (void)api->hook_remove(s_id_close);     s_id_close     = S5_HOOK_INVALID_ID;
         return -5;
     }
+    /* Headless cover capture: supplyVideoSource (4-arg, safe inline hook) */
+    if (api->hook_inline(VA_SUPPLY_VIDEO, (void *)hook_svg,
+                         &s_id_svg, (void **)&s_next_svg) != S5_HOOK_OK) {
+        (void)api->hook_remove(s_id_phys_alt);  s_id_phys_alt  = S5_HOOK_INVALID_ID;
+        (void)api->hook_remove(s_id_rec_limit); s_id_rec_limit = S5_HOOK_INVALID_ID;
+        (void)api->hook_remove(s_id_open1);     s_id_open1     = S5_HOOK_INVALID_ID;
+        (void)api->hook_remove(s_id_open2);     s_id_open2     = S5_HOOK_INVALID_ID;
+        (void)api->hook_remove(s_id_close);     s_id_close     = S5_HOOK_INVALID_ID;
+        return -6;
+    }
 
     /* 3. Resolve A:/B: volume handles & register bottom red progress bar HUD (hidden while idle!) */
     fmt_refresh_drv_handles();
@@ -6984,7 +7430,7 @@ int s5_plugin_init(const S5CoreApi *api) {
     if (l2_live < 0) return -15;
     s_l2_live = l2_live;
 
-    static const S5UiItemSpec live_items[7] = {
+    static const S5UiItemSpec live_items[6] = {
         {
             .plugin_fourcc = FOURCC_FMTF, .item_id = 17u, .kind = S5_UI_INT,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE, .refresh_ms = 500u,
@@ -7019,17 +7465,11 @@ int s5_plugin_init(const S5CoreApi *api) {
         {
             .plugin_fourcc = FOURCC_FMTF, .item_id = 27u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "自动静帧封面(快速)",
+            .label = "自动取第一帧做封面",
             .ctx = &s_auto_cover, .get_val = ff_get_i32, .set_val = ff_set_bool,
         },
-        {
-            .plugin_fourcc = FOURCC_FMTF, .item_id = 28u, .kind = S5_UI_TOGGLE,
-            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "苹果原分辨率首帧HEIC(实验)",
-            .ctx = &s_hq_apple, .get_val = ff_get_i32, .set_val = ff_set_bool,
-        },
     };
-    for (uint32_t i = 0u; i < 7u; ++i) {
+    for (uint32_t i = 0u; i < 6u; ++i) {
         if (api->ui_register_item(l2_live, &live_items[i]) < 0) return -16;
     }
 
@@ -7182,6 +7622,12 @@ static void lph_v3_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) 
     s_live_pre_inject_rec = 0u;
     s_live_rec_bypass_until = 0u;
     s_live_hud_shutter_req = 0u;
+    s_hd_pending = 0u;
+    s_hd_arm = 0u;
+    if (s_api && s_api->hook_remove && s_id_svg != S5_HOOK_INVALID_ID) {
+        (void)s_api->hook_remove(s_id_svg);
+        s_id_svg = S5_HOOK_INVALID_ID;
+    }
     if (s_api && s_api->key_unregister_action) {
         if (s_act_live != S5_KEY_INVALID_HANDLE) (void)s_api->key_unregister_action(s_act_live);
         if (s_act_rec  != S5_KEY_INVALID_HANDLE) (void)s_api->key_unregister_action(s_act_rec);
