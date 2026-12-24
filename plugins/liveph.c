@@ -1138,7 +1138,7 @@ static uint32_t heif_build_header(
     uint32_t width, uint32_t height, uint32_t bit_depth,
     const uint8_t *hvcc, uint32_t hvcc_len,
     uint32_t image_data_len, uint32_t exif_tiff_len,
-    int is_bt709
+    int is_bt709, uint32_t xmp_item_len
 ) {
     if (cap < 2048u) return 0u;
     uint32_t p = 0u;
@@ -1158,7 +1158,9 @@ static uint32_t heif_build_header(
     box_end(buf, s_ftyp, p);
 
     uint32_t has_exif = (exif_tiff_len > 0u) ? 1u : 0u;
-    uint32_t item_cnt = 1u + has_exif;
+    uint32_t has_xmp = (xmp_item_len > 0u) ? 1u : 0u;
+    uint32_t item_cnt = 1u + has_exif + has_xmp;
+    uint32_t xmp_id = has_exif ? 3u : 2u;
     uint32_t exif_item_len = has_exif ? (10u + exif_tiff_len) : 0u;
 
     /* meta (2 passes? No, patch iloc base offsets in-place right after meta completes!) */
@@ -1199,6 +1201,16 @@ static uint32_t heif_build_header(
         wr_be32(buf + p, 0u); p += 4u;
         wr_be32(buf + p, exif_item_len); p += 4u;
     }
+    uint32_t iloc_off3_pos = 0u;
+    if (has_xmp) {
+        wr_be16(buf + p, (uint16_t)xmp_id); p += 2u;
+        wr_be16(buf + p, 0u); p += 2u;
+        iloc_off3_pos = p;
+        wr_be32(buf + p, 0u); p += 4u;
+        wr_be16(buf + p, 1u); p += 2u;
+        wr_be32(buf + p, 0u); p += 4u;
+        wr_be32(buf + p, xmp_item_len); p += 4u;
+    }
     box_end(buf, s_iloc, p);
 
     /* iinf */
@@ -1221,6 +1233,18 @@ static uint32_t heif_build_header(
         wr_be16(buf + p, 0u); p += 2u;
         ff_memcpy(buf + p, "Exif", 4u); p += 4u;
         buf[p++] = 0u;
+        box_end(buf, s_in, p);
+    }
+    if (has_xmp) {
+        uint32_t s_in = p;
+        p = fullbox_begin(buf, p, "infe", 2u, 0u);
+        wr_be16(buf + p, (uint16_t)xmp_id); p += 2u;
+        wr_be16(buf + p, 0u); p += 2u;
+        ff_memcpy(buf + p, "mime", 4u); p += 4u;
+        buf[p++] = 0u; /* item_name */
+        ff_memcpy(buf + p, "application/rdf+xml", 19u); p += 19u;
+        buf[p++] = 0u; /* content_type */
+        buf[p++] = 0u; /* content_encoding */
         box_end(buf, s_in, p);
     }
     box_end(buf, s_iinf, p);
@@ -1295,15 +1319,25 @@ static uint32_t heif_build_header(
     box_end(buf, s_iprp, p);
 
     /* iref (cdsc) */
-    if (has_exif) {
+    if (has_exif || has_xmp) {
         uint32_t s_iref = p;
         p = fullbox_begin(buf, p, "iref", 0u, 0u);
-        uint32_t s_cdsc = p;
-        p = box_begin(buf, p, "cdsc");
-        wr_be16(buf + p, 2u); p += 2u;
-        wr_be16(buf + p, 1u); p += 2u;
-        wr_be16(buf + p, 1u); p += 2u;
-        box_end(buf, s_cdsc, p);
+        if (has_exif) {
+            uint32_t s_cdsc = p;
+            p = box_begin(buf, p, "cdsc");
+            wr_be16(buf + p, 2u); p += 2u;
+            wr_be16(buf + p, 1u); p += 2u;
+            wr_be16(buf + p, 1u); p += 2u;
+            box_end(buf, s_cdsc, p);
+        }
+        if (has_xmp) {
+            uint32_t s_cdsc = p;
+            p = box_begin(buf, p, "cdsc");
+            wr_be16(buf + p, (uint16_t)xmp_id); p += 2u;
+            wr_be16(buf + p, 1u); p += 2u;
+            wr_be16(buf + p, 1u); p += 2u;
+            box_end(buf, s_cdsc, p);
+        }
         box_end(buf, s_iref, p);
     }
 
@@ -1314,8 +1348,10 @@ static uint32_t heif_build_header(
     wr_be32(buf + iloc_off1_pos, data_start);
     if (has_exif)
         wr_be32(buf + iloc_off2_pos, data_start + image_data_len);
+    if (has_xmp)
+        wr_be32(buf + iloc_off3_pos, data_start + image_data_len + exif_item_len);
 
-    uint32_t mdat_total = 8u + image_data_len + exif_item_len;
+    uint32_t mdat_total = 8u + image_data_len + exif_item_len + xmp_item_len;
     wr_be32(buf + p, mdat_total);
     ff_memcpy(buf + p + 4u, "mdat", 4u);
     p += 8u;
@@ -1388,7 +1424,7 @@ static int fmt_convert_hsp(const FmtIo *io, const char *src_path, const char *ou
         img_len += 4u + s_hsp_slices[i].len;
 
     uint32_t hdr_len = heif_build_header(s_io_out, IO_CHUNK, sps_info.width, sps_info.height, bit_depth,
-                                         s_hsp_hvcc, hvcc_len, img_len, exif_tiff_len, 0);
+                                         s_hsp_hvcc, hvcc_len, img_len, exif_tiff_len, 0, 0u);
     if (hdr_len == 0u) {
         io->close(in_h);
         return -9;
@@ -2279,6 +2315,56 @@ static void build_motion_xmp_app1(uint8_t *out, uint32_t mp4_bytes, int platform
     while (pos < XMP_APP1_PAYLOAD_LEN) x[pos++] = ' ';
 }
 
+/* XMP metadata item for an Android HEIC Motion Photo.  Padding is the 8-byte
+ * size+type header of the top-level `mpvd` box that follows the HEIC image;
+ * the video bytes live inside that box (Android Motion Photo format 1.0,
+ * ISOBMFF-image-specific behavior). */
+#define MOTION_XMP_HEIC_LEN 1536u
+static uint8_t s_live_xmp[MOTION_XMP_HEIC_LEN] __attribute__((aligned(32)));
+
+static uint32_t build_motion_xmp_heic_xml(uint8_t *out, uint32_t cap, uint32_t mp4_bytes) {
+    char *x = (char *)out;
+    uint32_t pos = 0u;
+    if (cap < 512u) return 0u;
+    ff_strcat(x, &pos, cap,
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Adobe XMP Core 5.1.0-jc003\">\n"
+        "  <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n"
+        "    <rdf:Description rdf:about=\"\"\n"
+        "        xmlns:Camera=\"http://ns.google.com/photos/1.0/camera/\"\n"
+        "        xmlns:Container=\"http://ns.google.com/photos/1.0/container/\"\n"
+        "        xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\"\n"
+        "      Camera:MotionPhoto=\"1\"\n"
+        "      Camera:MotionPhotoVersion=\"1\"\n"
+        "      Camera:MotionPhotoPresentationTimestampUs=\"0\"\n"
+        "      Container:Version=\"1\">\n"
+        "      <Container:Directory>\n"
+        "        <rdf:Seq>\n"
+        "          <rdf:li rdf:parseType=\"Resource\">\n"
+        "            <Container:Item\n"
+        "              Item:Mime=\"image/heic\"\n"
+        "              Item:Semantic=\"Primary\"\n"
+        "              Item:Length=\"0\"\n"
+        "              Item:Padding=\"8\"/>\n"
+        "          </rdf:li>\n"
+        "          <rdf:li rdf:parseType=\"Resource\">\n"
+        "            <Container:Item\n"
+        "              Item:Mime=\"video/mp4\"\n"
+        "              Item:Semantic=\"MotionPhoto\"\n"
+        "              Item:Length=\"");
+    ff_strcat_u32(x, &pos, cap, mp4_bytes);
+    ff_strcat(x, &pos, cap,
+        "\"/>\n"
+        "          </rdf:li>\n"
+        "        </rdf:Seq>\n"
+        "      </Container:Directory>\n"
+        "    </rdf:Description>\n"
+        "  </rdf:RDF>\n"
+        "</x:xmpmeta>\n");
+    if (pos >= cap) return 0u;
+    while (pos < cap) x[pos++] = ' ';
+    return cap;
+}
+
 /* Build a minimal valid APP1 Exif segment carrying lowercase UserComment="ASCII\0\0\0oplus_8388608" (cnt=21, verified on ColorOS 16!) */
 static uint32_t build_oppo_minimal_exif(uint8_t *out) {
     /* TIFF LE: hdr(8) + IFD0(2+12+4=18 @ 8) + ExifIFD(2+12+4=18 @ 26) + UserComment(21+1pad=22 @ 44) = 66B */
@@ -3013,7 +3099,10 @@ static int heif_extract_sps_from_hvcc(const uint8_t *hvcc, uint32_t len,
 
 __attribute__((noinline))
 static int fmt_live_apple_heif(const FmtIo *io, void *vid_h, const char *uuid_str,
-                               const char *out_heif_path) {
+                               const char *out_heif_path,
+                               const uint8_t *xmp_data, uint32_t xmp_len,
+                               uint32_t *out_xmp_off) {
+    if (xmp_len && !xmp_data) return -24;
     uint32_t moov_off=0u, moov_sz=0u, moov_hdr=0u;
     uint32_t p = 0u;
     for (uint32_t i = 0u; i < 64u; ++i) {
@@ -3123,34 +3212,86 @@ static int fmt_live_apple_heif(const FmtIo *io, void *vid_h, const char *uuid_st
     if (si.width < 64u || si.height < 64u || si.width > 8192u || si.height > 8192u)
         return -20;
 
-    uint8_t mn[128];
-    uint32_t mn_len = build_apple_makernote(mn, uuid_str);
-    uint8_t *t = s_exif_buf + 10u;
-    ff_memset(t, 0u, 128u);
-    t[0] = 'I'; t[1] = 'I';
-    wr_le16(t + 2, 42u); wr_le32(t + 4, 8u);
-    wr_le16(t + 8, 1u);
-    wr_le16(t + 10, 0x8769u); wr_le16(t + 12, 4u); wr_le32(t + 14, 1u);
-    wr_le32(t + 18, 26u); wr_le32(t + 22, 0u);
-    wr_le16(t + 26, 1u);
-    wr_le16(t + 28, 0x927Cu); wr_le16(t + 30, 7u);
-    wr_le32(t + 32, mn_len); wr_le32(t + 36, 44u);
-    wr_le32(t + 40, 0u);
-    ff_memcpy(t + 44u, mn, mn_len);
-    uint32_t tiff_len = 44u + mn_len;
-    s_exif_buf[0]=0u; s_exif_buf[1]=0u; s_exif_buf[2]=0u; s_exif_buf[3]=6u;
-    ff_memcpy(s_exif_buf + 4u, "Exif\0\0", 6u);
+    uint32_t tiff_len = 0u;
+    if (uuid_str && uuid_str[0]) {
+        uint8_t mn[128];
+        uint32_t mn_len = build_apple_makernote(mn, uuid_str);
+        uint8_t *t = s_exif_buf + 10u;
+        ff_memset(t, 0u, 128u);
+        t[0] = 'I'; t[1] = 'I';
+        wr_le16(t + 2, 42u); wr_le32(t + 4, 8u);
+        wr_le16(t + 8, 1u);
+        wr_le16(t + 10, 0x8769u); wr_le16(t + 12, 4u); wr_le32(t + 14, 1u);
+        wr_le32(t + 18, 26u); wr_le32(t + 22, 0u);
+        wr_le16(t + 26, 1u);
+        wr_le16(t + 28, 0x927Cu); wr_le16(t + 30, 7u);
+        wr_le32(t + 32, mn_len); wr_le32(t + 36, 44u);
+        wr_le32(t + 40, 0u);
+        ff_memcpy(t + 44u, mn, mn_len);
+        tiff_len = 44u + mn_len;
+        s_exif_buf[0]=0u; s_exif_buf[1]=0u; s_exif_buf[2]=0u; s_exif_buf[3]=6u;
+        ff_memcpy(s_exif_buf + 4u, "Exif\0\0", 6u);
+    }
 
     uint32_t hdr_len = heif_build_header(s_io_out, IO_CHUNK, si.width, si.height, bit_depth,
-                                         s_hsp_hvcc, hvcc_len, sample_sz, tiff_len, 1);
+                                         s_hsp_hvcc, hvcc_len, sample_sz, tiff_len, 1, xmp_len);
     if (hdr_len == 0u) return -21;
     void *dst_h = io->open_w(out_heif_path);
     if (!dst_h) return -22;
     int ok = io->write(dst_h, s_io_out, hdr_len) &&
-             io_copy_range(io, vid_h, sample_off, dst_h, sample_sz) &&
-             io->write(dst_h, s_exif_buf, 10u + tiff_len);
+             io_copy_range(io, vid_h, sample_off, dst_h, sample_sz);
+    if (ok && tiff_len) ok = io->write(dst_h, s_exif_buf, 10u + tiff_len);
+    if (ok && xmp_len) ok = io->write(dst_h, xmp_data, xmp_len);
     io->close(dst_h);
+    if (out_xmp_off) *out_xmp_off = hdr_len + sample_sz + (tiff_len ? 10u + tiff_len : 0u);
     return ok ? 0 : -23;
+}
+
+/* Android HEIC Motion Photo: [HEIC still with XMP][8-byte mpvd header][MP4].
+ * The `mpvd` size field includes its own 8-byte header, per Motion Photo 1.0;
+ * the XMP primary item Padding is 8.  We patch both after the video is written. */
+static int fmt_live_android_heic(const FmtIo *io, void *vid_h, const char *out_path) {
+    char drv = path_drive_letter(out_path);
+    char tmp_path[PATH_CAP];
+    path_build_out(drv, "LTMP", "HQSTILL", ".HEIC", tmp_path, sizeof(tmp_path));
+    if (build_motion_xmp_heic_xml(s_live_xmp, MOTION_XMP_HEIC_LEN, 0u) == 0u)
+        return -1;
+    uint32_t xmp_off = 0u;
+    int rc = fmt_live_apple_heif(io, vid_h, 0, tmp_path,
+                                 s_live_xmp, MOTION_XMP_HEIC_LEN, &xmp_off);
+    if (rc != 0) return rc;
+    void *in_h = io->open_r(tmp_path);
+    if (!in_h) return -2;
+    void *out_h = io->open_w(out_path);
+    if (!out_h) { io->close(in_h); return -3; }
+    uint32_t still_len = 0u;
+    int ok = 1;
+    while (ok) {
+        uint32_t got = io->read(in_h, s_big_buf, BIG_COPY_CHUNK);
+        if (got == 0u) break;
+        if (!io->write(out_h, s_big_buf, got)) { ok = 0; break; }
+        still_len += got;
+    }
+    io->close(in_h);
+    uint8_t mpvd_hdr[8];
+    ff_memset(mpvd_hdr, 0u, sizeof(mpvd_hdr));
+    if (ok && still_len == 0u) ok = 0;
+    if (ok) ok = io->write(out_h, mpvd_hdr, 8u); /* placeholder, patched below */
+    uint32_t vid_bytes = 0u;
+    if (ok) ok = io_copy_mp4_sanitized(io, vid_h, out_h, &vid_bytes);
+    if (ok && vid_bytes > 0u) {
+        wr_be32(mpvd_hdr, 8u + vid_bytes);
+        ff_memcpy(mpvd_hdr + 4u, "mpvd", 4u);
+        ok = build_motion_xmp_heic_xml(s_live_xmp, MOTION_XMP_HEIC_LEN, vid_bytes) != 0u;
+        if (ok) ok = io->seek(out_h, still_len) && io->write(out_h, mpvd_hdr, 8u) &&
+                     io->seek(out_h, xmp_off) &&
+                     io->write(out_h, s_live_xmp, MOTION_XMP_HEIC_LEN);
+    } else {
+        ok = 0;
+    }
+    io->close(out_h);
+    if (s_api && s_api->file_unlink) (void)s_api->file_unlink(tmp_path);
+    return ok ? 0 : -4;
 }
 
 /* Write Apple Live Photo cover .JPG with Apple ContentIdentifier MakerNote */
@@ -3635,7 +3776,7 @@ __attribute__((noinline))
 static int fmt_convert_video_live(
     const FmtIo *io, const char *vid_path, const char *explicit_cover_jpg,
     const char *fallback_cover_jpg, int platform, uint32_t seq_id,
-    char *actual_out, uint32_t out_cap, int hq_apple
+    char *actual_out, uint32_t out_cap, int hq_heic, int android_heic
 ) {
     void *vid_h = io->open_r(vid_path);
     if (!vid_h) return -1;
@@ -3705,10 +3846,10 @@ static int fmt_convert_video_live(
     int rc = 0;
     char out_jpg[PATH_CAP], out_mov[PATH_CAP];
     if (platform == LIVE_PLAT_APPLE || platform == LIVE_PLAT_BOTH) {
-        path_build_out(drv, "LTMP", stem_l, hq_apple ? ".HEIC" : ".JPG", out_jpg, sizeof(out_jpg));
+        path_build_out(drv, "LTMP", stem_l, hq_heic ? ".HEIC" : ".JPG", out_jpg, sizeof(out_jpg));
         path_build_out(drv, "LTMP", stem_l, ".MOV", out_mov, sizeof(out_mov));
-        if (hq_apple)
-            rc = fmt_live_apple_heif(io, vid_h, uuid, out_jpg);
+        if (hq_heic)
+            rc = fmt_live_apple_heif(io, vid_h, uuid, out_jpg, 0, 0u, 0);
         else
             rc = fmt_live_apple_jpg(io, cov_h, cov_off, cov_len, uuid, out_jpg);
         if (rc == 0)
@@ -3717,12 +3858,22 @@ static int fmt_convert_video_live(
     }
     if (rc == 0 && platform != LIVE_PLAT_APPLE) {
         int and_plat = (platform == LIVE_PLAT_BOTH) ? LIVE_PLAT_ANDROID : platform;
-        path_build_out(drv, "LTMP", stem_m_lfn, ".JPG", out_jpg, sizeof(out_jpg));
-        rc = fmt_live_android(io, cov_h, cov_off, cov_len, vid_h, out_jpg, and_plat);
-        if (rc == -2) {
-            /* FAT32 8.3 fallback on <=32GB SDHC cards */
-            path_build_out(drv, "LTMP", stem_m_83, ".JPG", out_jpg, sizeof(out_jpg));
+        path_build_out(drv, "LTMP", stem_m_lfn, android_heic ? ".HEIC" : ".JPG",
+                       out_jpg, sizeof(out_jpg));
+        if (android_heic) {
+            rc = fmt_live_android_heic(io, vid_h, out_jpg);
+            if (rc == -2) {
+                /* FAT32 8.3 fallback: MV_xxxMP.HEIC */
+                path_build_out(drv, "LTMP", stem_m_83, ".HEIC", out_jpg, sizeof(out_jpg));
+                rc = fmt_live_android_heic(io, vid_h, out_jpg);
+            }
+        } else {
             rc = fmt_live_android(io, cov_h, cov_off, cov_len, vid_h, out_jpg, and_plat);
+            if (rc == -2) {
+                /* FAT32 8.3 fallback on <=32GB SDHC cards */
+                path_build_out(drv, "LTMP", stem_m_83, ".JPG", out_jpg, sizeof(out_jpg));
+                rc = fmt_live_android(io, cov_h, cov_off, cov_len, vid_h, out_jpg, and_plat);
+            }
         }
         if (rc == 0 && actual_out) ff_strcpy(actual_out, out_jpg, out_cap);
     }
@@ -3764,7 +3915,7 @@ static int live_copy_temp_to_final(const char *src, const char *dst) {
 
 __attribute__((noinline))
 static int live_commit_outputs(const char *src_path, int platform,
-                               uint32_t seq_id, const char *tmp_actual, int hq_apple) {
+                               uint32_t seq_id, const char *tmp_actual, int apple_heic) {
     char drv = path_drive_letter(src_path);
     char live_dir[32], tmp_jpg[PATH_CAP], tmp_mov[PATH_CAP];
     char fin_jpg[PATH_CAP], fin_mov[PATH_CAP], tmp_android[PATH_CAP], fin_android[PATH_CAP];
@@ -3775,9 +3926,9 @@ static int live_commit_outputs(const char *src_path, int platform,
         char stem_l[12]; uint32_t sp = 0u;
         ff_strcat(stem_l, &sp, sizeof(stem_l), "L");
         ff_strcat_u32_pad(stem_l, &sp, sizeof(stem_l), seq_id % 10000000u, 7u);
-        path_build_out(drv, "LTMP", stem_l, hq_apple ? ".HEIC" : ".JPG", tmp_jpg, sizeof(tmp_jpg));
+        path_build_out(drv, "LTMP", stem_l, apple_heic ? ".HEIC" : ".JPG", tmp_jpg, sizeof(tmp_jpg));
         path_build_out(drv, "LTMP", stem_l, ".MOV", tmp_mov, sizeof(tmp_mov));
-        path_build_out(drv, "LIVE", stem_l, hq_apple ? ".HEIC" : ".JPG", fin_jpg, sizeof(fin_jpg));
+        path_build_out(drv, "LIVE", stem_l, apple_heic ? ".HEIC" : ".JPG", fin_jpg, sizeof(fin_jpg));
         path_build_out(drv, "LIVE", stem_l, ".MOV", fin_mov, sizeof(fin_mov));
         /* MOV first, then the still: a torn commit can never pair new JPG with old MOV. */
         if (!live_copy_temp_to_final(tmp_mov, fin_mov) ||
@@ -4493,6 +4644,8 @@ static int32_t s_live_auto     = 0;
 static int32_t s_live_platform = LIVE_PLAT_BOTH;
 static int32_t s_live_cover    = LIVE_COVER_DEFAULT;
 static int32_t s_auto_cover    = 1; /* auto extract first frame with native Playback Save Frame */
+static int32_t s_apple_heic    = 1; /* Apple still format: 1=HEIC(默认) 0=JPG */
+static int32_t s_android_heic  = 0; /* Android still format: 1=HEIC 0=JPG(默认) */
 static int32_t s_paused        = 0;
 static volatile uint8_t s_auto_cover_armed = 0u;
 static char     s_auto_cover_stem[16];
@@ -4957,14 +5110,24 @@ static void pending_clear_all(void) {
 #define HD_NTRIAL            5u
 #define HD_JPG_ALLOC         0x00300000u
 #define HD_JPG_QUALITY       96u
+#define HD_OUT_ALLOC_10      0x00AC0000u   /* 0x0A31 needs 0xAB9F00 (4-plane 8+2 split) */
+#define HD_10_C_MSB          0x5ABE00u
+#define HD_10_Y_LSB_OFF      0x881D00u     /* Y_MSB + C_MSB */
+#define HD_10_C_LSB_OFF      0x9FC900u     /* + Y_LSB */
 
-typedef struct { uint16_t in_fmt, d8, sw, sh, cw, ch, e4; uint32_t stride_override; } HdTrial;
+typedef struct { uint16_t in_fmt, d8, sw, sh, cw, ch, e4, ofmt; uint32_t stride_override; } HdTrial;
 static const HdTrial k_hd_trials[HD_NTRIAL] = {
-    { 0x8AB1u, 0xFFu, 2880u, 1920u, 2880u, 1920u, 0u, 0u      },
-    { 0x8AB1u, 0x09u, 2880u, 1920u, 2880u, 1920u, 1u, 0u      },
-    { 0x88B1u, 0xFFu, 2880u, 1920u, 2880u, 1920u, 0u, 0u      },
-    { 0x8AB1u, 0xFFu, 2880u, 2160u, 2880u, 1920u, 0u, 0u      },
-    { 0x8AB1u, 0xFFu, 2880u, 1920u, 2880u, 1920u, 0u, 0x1680u },
+    /* NOTE: 10-bit 8+2 split-plane 0x0A31 trial is temporarily DISABLED.
+     * It runs and gives Y PSNR 52.6 dB, but the chroma plane layout is not yet
+     * decoded correctly (C_MSB^0x80 + lsb gives only ~27.9 dB).  See status doc
+     * round155-158.  Re-enable by prepending:
+     *   { 0x8AB1u, 0xFFu, 2880u, 1920u, 2880u, 1920u, 0u, 0x0A31u, 0u },
+     * Known-good 8-bit NV12 0x0831 trials: */
+    { 0x8AB1u, 0xFFu, 2880u, 1920u, 2880u, 1920u, 0u, 0x0831u, 0u      },
+    { 0x8AB1u, 0x09u, 2880u, 1920u, 2880u, 1920u, 1u, 0x0831u, 0u      },
+    { 0x88B1u, 0xFFu, 2880u, 1920u, 2880u, 1920u, 0u, 0x0831u, 0u      },
+    { 0x8AB1u, 0xFFu, 2880u, 2160u, 2880u, 1920u, 0u, 0x0831u, 0u      },
+    { 0x8AB1u, 0xFFu, 2880u, 1920u, 2880u, 1920u, 0u, 0x0831u, 0x1680u },
 };
 
 static S5HookId s_id_svg = S5_HOOK_INVALID_ID;
@@ -4982,6 +5145,8 @@ static volatile uint32_t s_hd_trial_idx, s_hd_win_idx = 0xFFFFFFFFu;
 static volatile uint32_t s_hd_out_info0, s_hd_out_info1, s_hd_out_stride;
 static volatile uint32_t s_hd_try_rc[HD_NTRIAL], s_hd_try_msg1[HD_NTRIAL];
 static volatile uint32_t s_hd_jpg_size, s_hd_wr_rc, s_hd_nz_y;
+static volatile uint32_t s_hd_win_info[16];
+static volatile uint32_t s_hd_dump_rc = 0xEEEEEEEEu;
 static uint32_t s_hd_out_h;   /* official DRAM allocator handle (0 = heap_alloc path) */
 static volatile uint32_t s_hd_hs[16];   /* heap stats snapshot (diagnostic) */
 static volatile uint32_t s_hd_hs2[16];
@@ -5091,9 +5256,15 @@ static void hd_build_req(const HdTrial *t)
     hd_put32(s_hd_req, 0x54u, 0u);
     hd_put32(s_hd_req, 0x58u, 0u);
     hd_put32(s_hd_req, 0x5Cu, 3u);
-    hd_put16(s_hd_req, 0x60u, 0x0831u);
+    hd_put16(s_hd_req, 0x60u, t->ofmt ? t->ofmt : 0x0831u);
     hd_put32(s_hd_req, 0x64u, (uint32_t)(uintptr_t)s_hd_out);
-    hd_put32(s_hd_req, 0x68u, (uint32_t)(uintptr_t)s_hd_out + s_hd_out_y_off);
+    if (t->ofmt == 0x0A31u) {
+        hd_put32(s_hd_req, 0x68u, (uint32_t)(uintptr_t)s_hd_out + HD_10_C_MSB);
+        hd_put32(s_hd_req, 0x6Cu, (uint32_t)(uintptr_t)s_hd_out + HD_10_Y_LSB_OFF);
+        hd_put32(s_hd_req, 0x70u, (uint32_t)(uintptr_t)s_hd_out + HD_10_C_LSB_OFF);
+    } else {
+        hd_put32(s_hd_req, 0x68u, (uint32_t)(uintptr_t)s_hd_out + s_hd_out_y_off);
+    }
     hd_put32(s_hd_req, 0x74u, HD_OUT_W);
     hd_put32(s_hd_req, 0x78u, HD_OUT_H);
     hd_put32(s_hd_req, 0x7Cu, HD_OUT_W);
@@ -5156,6 +5327,64 @@ static void hd_save_prep(void)
     }
 }
 
+static inline int32_t hd_rnd_div(int32_t num, int32_t den)
+{
+    return num >= 0 ? (num + den / 2) / den : -((-num + den / 2) / den);
+}
+
+/* 0x0A31 = 10-bit 8+2 split plane 4:2:0: Y_MSB | C_MSB | Y_LSB | C_LSB.
+ * 10-bit is limited range (Y 64..940, C 512+-448).  Round once to full-range 8-bit:
+ *   Y8 = round((Y10-64)*255/876), C8 = round((C10-512)*255/896) + 128.
+ * In-place compaction is safe: the packed dst advances slower than the src stride. */
+static void hd_save_prep10(void)
+{
+    hd_dcache_inv((uint32_t)(uintptr_t)s_hd_out, s_hd_out_size);
+
+    const uint8_t *ym = s_hd_out;
+    const uint8_t *cm = s_hd_out + HD_10_C_MSB;
+    const uint8_t *yl = s_hd_out + HD_10_Y_LSB_OFF;
+    const uint8_t *cl = s_hd_out + HD_10_C_LSB_OFF;
+    /* out_info[11..14] = the 4 plane strides: Y_MSB, C_MSB, Y_LSB, C_LSB
+     * (verified on hw: 0xB80, 0xB80, 0x300, 0x300; [7]=Y stride dup, [9]/[10]=w/h) */
+    uint32_t sy = s_hd_out_info[11], sc = s_hd_out_info[12];
+    uint32_t syl = s_hd_out_info[13], scl = s_hd_out_info[14];
+    if (sy < 2880u || sy > 8192u) sy = HD_OUT_STRIDE;
+    if (sc < 2880u || sc > 8192u) sc = HD_OUT_STRIDE;
+    if (syl < 720u || syl > 4096u) syl = 0x300u;
+    if (scl < 720u || scl > 4096u) scl = 0x300u;
+
+    uint8_t *dst = s_hd_out;
+    uint32_t nz = 0u;
+    for (uint32_t row = 0u; row < HD_OUT_H; ++row) {
+        const uint8_t *mr = ym + row * sy;
+        const uint8_t *lr = yl + row * syl;
+        uint8_t *dr = dst + row * HD_OUT_W;
+        for (uint32_t x = 0u; x < HD_OUT_W; ++x) {
+            uint32_t v = ((uint32_t)mr[x] << 2) | ((lr[x >> 2] >> ((x & 3u) * 2u)) & 3u);
+            int32_t y8 = hd_rnd_div(((int32_t)v - 64) * 255, 876);
+            if (y8 < 0) y8 = 0;
+            if (y8 > 255) y8 = 255;
+            dr[x] = (uint8_t)y8;
+            if (y8) nz++;
+        }
+    }
+    s_hd_nz_y = nz;
+    uint8_t *cdst = dst + HD_OUT_W * HD_OUT_H;
+    for (uint32_t row = 0u; row < (HD_OUT_H / 2u); ++row) {
+        const uint8_t *mr = cm + row * sc;
+        const uint8_t *lr = cl + row * scl;
+        uint8_t *dr = cdst + row * HD_OUT_W;
+        for (uint32_t x = 0u; x < HD_OUT_W; ++x) {
+            /* chroma is stored with the +0x80 sign bias (same as the 8-bit 0x0831 C plane) */
+            uint32_t v = (((uint32_t)(mr[x] ^ 0x80u)) << 2) | ((lr[x >> 2] >> ((x & 3u) * 2u)) & 3u);
+            int32_t c8 = hd_rnd_div(((int32_t)v - 512) * 255, 896) + 128;
+            if (c8 < 0) c8 = 0;
+            if (c8 > 255) c8 = 255;
+            dr[x] = (uint8_t)c8;
+        }
+    }
+}
+
 static void hd_decode_run(void)
 {
     uint32_t wr = 0xFFFFFFFFu;
@@ -5178,11 +5407,11 @@ static void hd_decode_run(void)
          * input copy lives (need 0x816000).  Allocate the 8.5 MiB NV12 out straight
          * from Panasonic's official 1.75 GiB Bank-0 DRAM allocator instead. */
         uint32_t hh = ((uint32_t (*)(uint32_t, uint32_t, uint32_t))(uintptr_t)0x067E2E81u)(
-                          HD_OUT_ALLOC_PREF, 1u, 0u);
+                          HD_OUT_ALLOC_10, 1u, 0u);
         if (hh) {
             uint32_t ba = ((uint32_t (*)(uint32_t))(uintptr_t)0x067E30C9u)(hh);
             uint32_t sz = ((uint32_t (*)(uint32_t))(uintptr_t)0x067E310Du)(hh);
-            if (ba >= 0x06000000u && ba < 0x40000000u && sz >= HD_OUT_ALLOC_MIN) {
+            if (ba >= 0x06000000u && ba < 0x40000000u && sz >= 0xAB9F00u) {
                 s_hd_out = (uint8_t *)(uintptr_t)ba;
                 s_hd_out_h = hh;
                 s_hd_out_size = sz;
@@ -5239,8 +5468,8 @@ static void hd_decode_run(void)
         if (s_hd_cb_msg1 == 0x2Du && s_hd_out_info[1] == 0u) { s_hd_win_idx = idx; break; }
     }
     if (s_hd_win_idx == 0xFFFFFFFFu) goto fail;
-
-    hd_save_prep();
+    for (uint32_t k = 0u; k < 16u; ++k) s_hd_win_info[k] = s_hd_out_info[k];
+    if (k_hd_trials[s_hd_win_idx].ofmt == 0x0A31u) hd_save_prep10(); else hd_save_prep();
     if (s_hd_in && s_api->heap_free) { s_api->heap_free(s_hd_in); s_hd_in = 0; }
     if (!s_hd_jpg) s_hd_jpg = (uint8_t *)s_api->heap_alloc(HD_JPG_ALLOC, 128u);
     if (!s_hd_jpg) goto fail;
@@ -6038,10 +6267,10 @@ static void execute_job(const FmtJob *job) {
         fmt_set_progress(15u);
         int rc = fmt_convert_video_live(&s_s5_io, src_path, explicit_cov, fallback_cov,
                                         s_live_platform, seq, actual, sizeof(actual),
-                                        s_auto_cover ? 1 : 0);
+                                        s_apple_heic, s_android_heic);
         if (rc == 0)
             rc = live_commit_outputs(src_path, s_live_platform, seq, actual,
-                                     s_auto_cover ? 1 : 0);
+                                     s_apple_heic);
         /* Keep the journal on failure: the next boot retries and overwrites any partial result. */
         if (rc == 0) live_journal_clear();
         fmt_set_progress(100u);
@@ -7381,6 +7610,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         "安卓通用",
         "iOS+安卓双输出",
     };
+    static const char *const FMT_LABELS[2] = { "JPG", "HEIC" };
 
     static const S5UiItemSpec ctl_items[6] = {
         {
@@ -7430,7 +7660,7 @@ int s5_plugin_init(const S5CoreApi *api) {
     if (l2_live < 0) return -15;
     s_l2_live = l2_live;
 
-    static const S5UiItemSpec live_items[6] = {
+    static const S5UiItemSpec live_items[8] = {
         {
             .plugin_fourcc = FOURCC_FMTF, .item_id = 17u, .kind = S5_UI_INT,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE, .refresh_ms = 500u,
@@ -7468,8 +7698,22 @@ int s5_plugin_init(const S5CoreApi *api) {
             .label = "自动取第一帧做封面",
             .ctx = &s_auto_cover, .get_val = ff_get_i32, .set_val = ff_set_bool,
         },
+        {
+            .plugin_fourcc = FOURCC_FMTF, .item_id = 28u, .kind = S5_UI_ENUM,
+            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "苹果照片格式",
+            .enum_labels = FMT_LABELS, .enum_count = 2u,
+            .ctx = &s_apple_heic, .get_val = ff_get_i32, .set_val = ff_set_bool,
+        },
+        {
+            .plugin_fourcc = FOURCC_FMTF, .item_id = 29u, .kind = S5_UI_ENUM,
+            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "安卓照片格式",
+            .enum_labels = FMT_LABELS, .enum_count = 2u,
+            .ctx = &s_android_heic, .get_val = ff_get_i32, .set_val = ff_set_bool,
+        },
     };
-    for (uint32_t i = 0u; i < 6u; ++i) {
+    for (uint32_t i = 0u; i < 8u; ++i) {
         if (api->ui_register_item(l2_live, &live_items[i]) < 0) return -16;
     }
 
