@@ -5107,7 +5107,7 @@ static void pending_clear_all(void) {
 #define HD_OUT_ALLOC_MIN     0x00820000u
 #define HD_OUT_PACKED_BYTES  (HD_OUT_W * HD_OUT_H * 3u / 2u)
 #define HD_IN_BYTES          (0x1900u * 960u)
-#define HD_NTRIAL            5u
+#define HD_NTRIAL            6u
 #define HD_JPG_ALLOC         0x00300000u
 #define HD_JPG_QUALITY       96u
 #define HD_OUT_ALLOC_10      0x00AC0000u   /* 0x0A31 needs 0xAB9F00 (4-plane 8+2 split) */
@@ -5117,12 +5117,13 @@ static void pending_clear_all(void) {
 
 typedef struct { uint16_t in_fmt, d8, sw, sh, cw, ch, e4, ofmt; uint32_t stride_override; } HdTrial;
 static const HdTrial k_hd_trials[HD_NTRIAL] = {
-    /* NOTE: 10-bit 8+2 split-plane 0x0A31 trial is temporarily DISABLED.
-     * It runs and gives Y PSNR 52.6 dB, but the chroma plane layout is not yet
-     * decoded correctly (C_MSB^0x80 + lsb gives only ~27.9 dB).  See status doc
-     * round155-158.  Re-enable by prepending:
-     *   { 0x8AB1u, 0xFFu, 2880u, 1920u, 2880u, 1920u, 0u, 0x0A31u, 0u },
-     * Known-good 8-bit NV12 0x0831 trials: */
+    /* trial0: 10-bit 8+2 split-plane 0x0A31 -> highest quality (hw-verified
+     *   Y 52.2 dB, U/V 54.8 dB vs the source 10-bit frame, ~+5.5 dB over 0x0831).
+     *   Planes: Y_MSB | C_MSB | Y_LSB | C_LSB (strides out_info[11..14]),
+     *   chroma is NV12-interleaved (U,V) with ^0x80 bias, 2-bit LSB packed
+     *   4 samples/byte in the same interleaved order; 10-bit is limited range.
+     * Fallbacks: the known-good 8-bit NV12 0x0831 trials. */
+    { 0x8AB1u, 0xFFu, 2880u, 1920u, 2880u, 1920u, 0u, 0x0A31u, 0u      },
     { 0x8AB1u, 0xFFu, 2880u, 1920u, 2880u, 1920u, 0u, 0x0831u, 0u      },
     { 0x8AB1u, 0x09u, 2880u, 1920u, 2880u, 1920u, 1u, 0x0831u, 0u      },
     { 0x88B1u, 0xFFu, 2880u, 1920u, 2880u, 1920u, 0u, 0x0831u, 0u      },
