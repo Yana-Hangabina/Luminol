@@ -369,21 +369,33 @@ static void fmt_set_progress(uint32_t pct) {
 #ifndef FMTFAC_HOST_TEST
 static volatile uint32_t s_stopping;
 static volatile uint8_t  s_rec_active;
+static volatile uint32_t s_live_bg;   /* background (auto-drain) live compose in progress */
+static volatile uint32_t s_preempt;   /* new capture started -> abort compose, retry later */
+static volatile uint8_t  s_rec_any           = 0u; /* ANY DCIM video write open (also when s_live_auto=0) */
+static volatile uint32_t s_rec_any_fd        = 0u;
+static volatile uint32_t s_rec_any_tick      = 0u;
+static uint32_t s_autodrain_fail;     /* consecutive auto-drain decode failures (stop after 3) */
 
-/* Pause Core 1 background SD I/O whenever the camera is actively recording video!
- * Prevents SDMMC/FAT contention so shooting a new Live Photo clip NEVER aborts or fails
- * an in-progress Live Photo synthesis running in the background. */
-static void fmt_wait_rec_idle(void) {
+/* Gate for Core 1 background SD I/O.
+ *   1 = proceed (if a recording was in progress we waited for it to end),
+ *   0 = ABORT current compose: a new capture (video write or still photo write) began
+ *       while we were mid-conversion (s_preempt set by record_open_fd).
+ * Never sleep/continue across a recording: the recorder mutates FAT + renames files,
+ * so resuming a half-written fd is unsafe -> abort, clean partial output, retry later. */
+static int fmt_wait_rec_idle(void) {
     int waited = 0;
-    while (!s_stopping &&
-           (s_rec_active || (*(const volatile uint8_t *)(uintptr_t)ADDR_MOVIE_REC_FLAG) != 0u)) {
+    for (;;) {
+        if (s_preempt || s_stopping) return 0;
+        if (!(s_rec_active || s_rec_any || (*(const volatile uint8_t *)(uintptr_t)ADDR_MOVIE_REC_FLAG) != 0u))
+            break;
         waited = 1;
         if (s_api && s_api->yield_ms) s_api->yield_ms(100u);
     }
-    if (waited && !s_stopping && s_api && s_api->yield_ms) {
+    if (waited && s_api && s_api->yield_ms) {
         /* Brief settle breath so VCL recorder finishes closing/renaming .MDT -> .MOV/.MP4 */
         s_api->yield_ms(300u);
     }
+    return (s_preempt || s_stopping) ? 0 : 1;
 }
 
 typedef uint32_t (*fw_fs_parse_t)(const char *, uint32_t *, const char **, uint16_t *);
@@ -394,7 +406,7 @@ typedef uint32_t (*fw_fs_close_t)(uint32_t, uint32_t);
 typedef int32_t  (*fw_fs_mkdir_t)(const char *);
 
 static void *s5_io_open_r(const char *path) {
-    fmt_wait_rec_idle();
+    if (!fmt_wait_rec_idle()) return 0;
     uint32_t drv = 0u, fd = 0u;
     const char *rel = 0;
     uint16_t flag = 0u;
@@ -406,7 +418,7 @@ static void *s5_io_open_r(const char *path) {
 }
 
 static void *s5_io_open_w(const char *path) {
-    fmt_wait_rec_idle();
+    if (!fmt_wait_rec_idle()) return 0;
     uint32_t drv = 0u, fd = 0u;
     const char *rel = 0;
     uint16_t flag = 0u;
@@ -422,7 +434,7 @@ static void *s5_io_open_w(const char *path) {
 }
 
 static int s5_io_seek(void *h, uint32_t pos) {
-    fmt_wait_rec_idle();
+    if (!fmt_wait_rec_idle()) return 0;
     return ((fw_fs_seek_t)(uintptr_t)FN_FS_SEEK)((uint32_t)(uintptr_t)h, pos, S5_FS_SEEK_SET) == 0u;
 }
 
@@ -435,7 +447,7 @@ static uint32_t s5_io_read(void *h, void *dst, uint32_t len) {
     /* Fast path: zero-copy 32B-aligned direct DMA up to 128 KiB bursts */
     if ((((uintptr_t)out | len) & 31u) == 0u) {
         while (total < len) {
-            fmt_wait_rec_idle();
+            if (!fmt_wait_rec_idle()) return 0;
             uint32_t chunk = (len - total > BIG_COPY_CHUNK) ? BIG_COPY_CHUNK : (len - total);
             uint8_t *p = out + total;
             if (s_api) s_api->dcache_clean_inv((uint32_t)(uintptr_t)p, chunk);
@@ -444,7 +456,7 @@ static uint32_t s5_io_read(void *h, void *dst, uint32_t len) {
                 /* 1x transient retry if camera shutter/recorder briefly held SD bus */
                 if (!s_stopping && s_api && s_api->yield_ms) {
                     s_api->yield_ms(150u);
-                    fmt_wait_rec_idle();
+                    if (!fmt_wait_rec_idle()) return 0;
                     stat[0] = 0u; stat[1] = 0u;
                     if (fn_read(fd, p, 0u, chunk, 0u, stat) != 0u || stat[1] == 0u)
                         break;
@@ -460,14 +472,14 @@ static uint32_t s5_io_read(void *h, void *dst, uint32_t len) {
     }
 
     while (total < len) {
-        fmt_wait_rec_idle();
+        if (!fmt_wait_rec_idle()) return 0;
         uint32_t chunk = (len - total > DMA_BOUNCE_CAP) ? DMA_BOUNCE_CAP : (len - total);
         if (s_api) s_api->dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, (chunk + 31u) & ~31u);
         uint32_t stat[2] = { 0u, 0u };
         if (fn_read(fd, s_dma_buf, 0u, chunk, 0u, stat) != 0u || stat[1] == 0u) {
             if (!s_stopping && s_api && s_api->yield_ms) {
                 s_api->yield_ms(150u);
-                fmt_wait_rec_idle();
+                if (!fmt_wait_rec_idle()) return 0;
                 stat[0] = 0u; stat[1] = 0u;
                 if (fn_read(fd, s_dma_buf, 0u, chunk, 0u, stat) != 0u || stat[1] == 0u)
                     break;
@@ -492,7 +504,7 @@ static int s5_io_write(void *h, const void *src, uint32_t len) {
     /* Fast path: zero-copy 32B-aligned direct DMA write up to 128 KiB bursts */
     if (((uintptr_t)in & 31u) == 0u) {
         while (off < len) {
-            fmt_wait_rec_idle();
+            if (!fmt_wait_rec_idle()) return 0;
             uint32_t chunk = (len - off > BIG_COPY_CHUNK) ? BIG_COPY_CHUNK : (len - off);
             const uint8_t *p = in + off;
             if (s_api) s_api->dcache_clean((uint32_t)(uintptr_t)p, (chunk + 31u) & ~31u);
@@ -500,7 +512,7 @@ static int s5_io_write(void *h, const void *src, uint32_t len) {
             if (fn_write(fd, (void *)(uintptr_t)p, 0u, chunk, 0u, stat) != 0u || stat[1] != chunk) {
                 if (!s_stopping && s_api && s_api->yield_ms) {
                     s_api->yield_ms(150u);
-                    fmt_wait_rec_idle();
+                    if (!fmt_wait_rec_idle()) return 0;
                     stat[0] = 0u; stat[1] = 0u;
                     if (fn_write(fd, (void *)(uintptr_t)p, 0u, chunk, 0u, stat) != 0u || stat[1] != chunk)
                         return 0;
@@ -514,7 +526,7 @@ static int s5_io_write(void *h, const void *src, uint32_t len) {
     }
 
     while (off < len) {
-        fmt_wait_rec_idle();
+        if (!fmt_wait_rec_idle()) return 0;
         uint32_t chunk = (len - off > DMA_BOUNCE_CAP) ? DMA_BOUNCE_CAP : (len - off);
         ff_memcpy(s_dma_buf, in + off, chunk);
         if (s_api) s_api->dcache_clean((uint32_t)(uintptr_t)s_dma_buf, (chunk + 31u) & ~31u);
@@ -522,7 +534,7 @@ static int s5_io_write(void *h, const void *src, uint32_t len) {
         if (fn_write(fd, s_dma_buf, 0u, chunk, 0u, stat) != 0u || stat[1] != chunk) {
             if (!s_stopping && s_api && s_api->yield_ms) {
                 s_api->yield_ms(150u);
-                fmt_wait_rec_idle();
+                if (!fmt_wait_rec_idle()) return 0;
                 stat[0] = 0u; stat[1] = 0u;
                 if (fn_write(fd, s_dma_buf, 0u, chunk, 0u, stat) != 0u || stat[1] != chunk)
                     return 0;
@@ -5644,7 +5656,10 @@ static void hd_decode_run(void)
         char dir[32], cov[PATH_CAP];
         path_build_dir(drv, "LTMP", dir, sizeof(dir));
         s_s5_io.mkdir_p(dir);
-        path_build_out(drv, "LTMP", "HDCV0001", ".JPG", cov, sizeof(cov));
+        { char cstem[12]; uint32_t cp = 0u;
+          ff_strcat(cstem, &cp, sizeof(cstem), "HC");
+          ff_strcat_u32_pad(cstem, &cp, sizeof(cstem), live_source_seq(s_hd_vid) % 10000u, 4u);
+          path_build_out(drv, "LTMP", cstem, ".JPG", cov, sizeof(cov)); }
         for (uint32_t t = 0u; t < 100u; ++t) {
             wr = (uint32_t)s_api->file_write_all(cov, s_hd_jpg, s_hd_jpg_size);
             if (wr == 0u) break;
@@ -5745,6 +5760,63 @@ static void hd_defer_save(void)
     }
     if (s_hd_in && s_api->heap_free) { s_api->heap_free(s_hd_in); s_hd_in = 0; }
     s_hd_in_ok = 0u; s_hd_arm = 0u; s_hd_taken = 0u;
+}
+
+/* 立即合成 = background auto-drain: take the first pending item, load its FR1 frame,
+ * run the SAME headless decode as the batch path (queues JOB_LIVE_PAIR on success). */
+static int live_pend_any(void)
+{
+    LphPendItem it;
+    for (int i = 0; i < (int)LPH_PEND_MAX; ++i)
+        if (live_pend_get(i, &it)) return 1;
+    return 0;
+}
+
+static int live_pend_start_first(void)
+{
+    for (int i = 0; i < (int)LPH_PEND_MAX; ++i) {
+        LphPendItem it;
+        if (!live_pend_get(i, &it)) continue;
+        resolve_video_path(&s_s5_io, it.src, sizeof(it.src));
+        if (!live_file_ok(it.src) || !live_file_ok(it.frame)) {
+            s_bd[0] = 2u;
+            if (s_api->file_unlink) (void)s_api->file_unlink(it.frame);
+            live_pend_del(i);
+            continue;
+        }
+        if (!s_hd_in) s_hd_in = (uint8_t *)s_api->heap_alloc(HD_IN_BYTES, 128u);
+        if (!s_hd_in) { s_bd[0] = 3u; return 0; }
+        {
+            void *h = s_s5_io.open_r(it.frame);
+            uint32_t got = 0u;
+            if (h) { got = s_s5_io.read(h, s_hd_in, HD_IN_BYTES); s_s5_io.close(h); }
+            s_bd[1] = got;
+            if (got != HD_IN_BYTES) {
+                s_bd[0] = 4u;
+                if (s_api->file_unlink) (void)s_api->file_unlink(it.frame);
+                live_pend_del(i);
+                continue;
+            }
+        }
+        s_bd[0] = 5u;
+        s_hd_in_ok = 1u;
+        s_hd_src_stride = 0x1900u;
+        ff_strcpy(s_hd_vid, it.src, sizeof(s_hd_vid));
+        s_hd_win_idx = 0xFFFFFFFFu;
+        s_hd_wr_rc = 0xFFFFFFFFu;
+        hd_decode_run();
+        s_bd[2] = s_hd_win_idx;
+        s_bd[3] = s_hd_jpg_size;
+        s_bd[4] = s_hd_wr_rc;
+        if (s_hd_win_idx != 0xFFFFFFFFu && s_hd_wr_rc == 0u) {
+            if (s_api->file_unlink) (void)s_api->file_unlink(it.frame);
+            live_pend_del(i);
+            return 1;
+        }
+        s_bd[0] = 6u;
+        return 0;
+    }
+    return 0;
 }
 
 /* Batch action body (runs on the worker task through JOB_BATCH_LIVE). */
@@ -5896,6 +5968,20 @@ static void record_open_fd(uint32_t drv, uint32_t fd, const char *rel, uint32_t 
         return;
     }
 
+    /* Any camera-side DCIM write open (still photo kind3 / video kind4) while a background
+     * live-photo compose is running -> preempt it. The compose aborts at the next io gate,
+     * removes its partial outputs, and is re-queued to retry after the capture ends. */
+    if (s_live_bg && (kind == 3u || kind == 4u)) s_preempt = 1u;
+
+    /* ANY DCIM video write open (live on OR off) -> recording-in-progress signal.
+     * 0x08AA45A4 (ADDR_MOVIE_REC_FLAG) reads 0 during a plain (s_live_auto=0) video,
+     * so it cannot be trusted as the busy indicator. */
+    if (kind == 4u) {
+        s_rec_any      = 1u;
+        s_rec_any_fd   = fd;
+        s_rec_any_tick = fmt_tick_ms();
+    }
+
     /* Live Photo 3-second recording limiter: arm on first DCIM video write open when s_live_auto is ON! */
     if (kind == 4u && s_live_auto && !s_paused) {
         char vstem[16];
@@ -6028,6 +6114,8 @@ static uint32_t hook_fs_close(uint32_t fd, uint32_t flags) {
                     s_rec_stop_phase = 0u;
                     s_rec_fd         = 0u;
                 }
+                if (fd == s_rec_any_fd || (uint32_t)(fmt_tick_ms() - s_rec_any_tick) >= 800u)
+                    s_rec_any = 0u;
                 s_scan_dirty = 1u;
                 ff_strcpy(s_last_vid, s_close_tmp, PATH_CAP);
                 s_last_vid_drv = drv;
@@ -6583,6 +6671,19 @@ static void execute_job(const FmtJob *job) {
         s_tm[2] = fmt_tick_ms();
         vio_cache_release();
         s_tm[3] = fmt_tick_ms();
+        if (s_preempt) {
+            /* New capture (video/still write open) started mid-compose: abort this attempt,
+             * delete partial outputs, retry after the capture ends (same job re-queued,
+             * pending FR1/journal untouched). Do NOT count as a failure. */
+            s_preempt = 0u;
+            live_cleanup_expected(seq, (uint32_t)s_live_platform, path_drive_letter(src_path));
+            if (job->type == JOB_LIVE_PAIR)
+                (void)queue_push(JOB_LIVE_PAIR, 0u, 0xFFFFFFFFu, src_path, aux_path);
+            s_job_skipped = 1u;
+            ff_strcpy(s_last_result, "合成让路（拍摄中），稍后自动继续", sizeof(s_last_result));
+            ff_strcpy(s_hud_done_msg, s_last_result, sizeof(s_hud_done_msg));
+            return;
+        }
         /* Direct-to-LIVE (no LTMP -> LIVE copy): out is already the final name.
          * Journal stays on failure: next boot re-queues and overwrites any partial result. */
         if (rc == 0 && !live_file_ok(actual)) rc = -31;
@@ -6594,6 +6695,10 @@ static void execute_job(const FmtJob *job) {
             ff_strcat(s_last_result, &pos, sizeof(s_last_result), "OK LIVE/");
             char bn[24]; path_basename(actual, bn, sizeof(bn));
             ff_strcat(s_last_result, &pos, sizeof(s_last_result), bn);
+            if (job->type == JOB_LIVE_PAIR && aux_path[0] && s_api->file_unlink &&
+                aux_path[2] == '\\' && aux_path[3] == 'L' && aux_path[4] == 'T' &&
+                aux_path[5] == 'M' && aux_path[6] == 'P')
+                (void)s_api->file_unlink(aux_path);
             dbg_ls_run();
         } else {
             s_live_err++;
@@ -6720,7 +6825,7 @@ static void live_auto_cover_run(void) {
         s_auto_cover_armed = 0u;
         return;
     }
-    if (s_rec_active || (*(const volatile uint8_t *)(uintptr_t)ADDR_MOVIE_REC_FLAG) != 0u)
+    if (s_rec_active || s_rec_any || (*(const volatile uint8_t *)(uintptr_t)ADDR_MOVIE_REC_FLAG) != 0u)
         return;
     if (!s_api || !s_api->yield_ms) {
         s_auto_cover_armed = 0u;
@@ -6801,10 +6906,12 @@ static int liveph_rec_key_action(void *ctx, const S5KeyEvent *ev) {
     if (s_live_rec_bypass_until &&
         (int32_t)(fmt_tick_ms() - s_live_rec_bypass_until) < 0)
         return S5_KEY_PASS;
-    if (s_rec_active || (*(const volatile uint8_t *)(uintptr_t)ADDR_MOVIE_REC_FLAG) != 0u)
+    if (s_rec_active || s_rec_any || (*(const volatile uint8_t *)(uintptr_t)ADDR_MOVIE_REC_FLAG) != 0u)
         return S5_KEY_PASS; /* let the stock REC key stop an active clip */
     if (s_live_pre_rec_req || s_live_pre_still_wait || s_live_pre_cover_ready)
         return S5_KEY_CONSUME;
+    /* 立即合成 = 后台自动合成，可被新拍摄抢占：合成中仍可直接再按 REC 拍下一条 */
+    if (s_live_bg) return S5_KEY_PASS;
     if (s_busy || s_q_head != s_q_tail) {
         if (s_api && s_api->ui_toast) s_api->ui_toast("后台处理中，请稍后再拍", 1600u);
         return S5_KEY_CONSUME;
@@ -6890,7 +6997,7 @@ static void fmt_worker_entry(uint32_t exinf) {
             continue;
         }
         /* Yield cleanly while a video is actively recording (zero SD contention with the VCL recorder!) */
-        if (s_rec_active || (*(const volatile uint8_t *)(uintptr_t)ADDR_MOVIE_REC_FLAG) != 0u) {
+        if (s_rec_active || s_rec_any || (*(const volatile uint8_t *)(uintptr_t)ADDR_MOVIE_REC_FLAG) != 0u) {
             if (s_api) s_api->fw_commit_ui();
             (void)fn_tslp(200);
             continue;
@@ -6902,9 +7009,25 @@ static void fmt_worker_entry(uint32_t exinf) {
         if (s_hd_pending && s_q_head == s_q_tail && !s_busy) {
             s_hd_pending = 0u;
             s_busy = 1u;
-            if (s_auto_cover && s_live_defer) hd_defer_save();   /* keep frame for batch */
-            else hd_decode_run();   /* blocking is fine on this uITRON worker (16 KiB stack) */
+            hd_defer_save();   /* ALWAYS persist 6.14MB frame + pending item (both modes) */
+            s_autodrain_fail = 0u;   /* new capture -> allow auto-drain attempts again */
             s_busy = 0u;
+            continue;
+        }
+        /* 立即合成 = 后台尽快合成：空闲（无录像/拍照）时自动取 pending 队列的下一项。
+         * 用户随时可以再拍（REC 放行，record_open_fd 会置 s_preempt 让当前合成让路）。 */
+        if (!s_live_defer && s_auto_cover && !s_paused && !s_busy &&
+            s_q_head == s_q_tail && !s_hd_pending && s_autodrain_fail < 3u &&
+            !(s_rec_active || s_rec_any || (*(const volatile uint8_t *)(uintptr_t)ADDR_MOVIE_REC_FLAG) != 0u) &&
+            live_pend_any()) {
+            int started;
+            s_preempt = 0u;
+            s_live_bg = 1u;
+            s_busy = 1u;
+            started = live_pend_start_first();
+            s_busy = 0u;
+            if (started) s_autodrain_fail = 0u;
+            else { s_autodrain_fail++; s_api->yield_ms(1000u); }
             continue;
         }
         if (s_auto_cover_armed && s_q_head == s_q_tail && !s_busy) {
@@ -6918,6 +7041,7 @@ static void fmt_worker_entry(uint32_t exinf) {
         FmtJob job = s_jobs[s_q_head];
         __asm__ volatile("dmb" ::: "memory");
         s_q_head = (s_q_head + 1u) & (JOB_QUEUE_CAP - 1u);
+        if (job.type == JOB_LIVE_PAIR && s_auto_cover && !s_live_defer) s_live_bg = 1u;
 
         /* Invalidate thumbnail preview before touching shared s_big_buf workspace! */
         s_thumb_ready     = 0u;
@@ -6948,6 +7072,7 @@ static void fmt_worker_entry(uint32_t exinf) {
 
         s_busy         = 0u;
         s_cur_job_type = 0u;
+        s_live_bg      = 0u;
 
         /* Wall-clock 3.0s emerald/red completion banner (skipped cleanly if frame was from a non-pending old video!) */
         if (!s_stopping && s_q_head == s_q_tail && !s_job_skipped) {
@@ -7509,7 +7634,7 @@ static void    ff_set_live_auto(void *ctx, int32_t v) {
     int32_t en = v ? 1 : 0;
     if (en == s_live_auto) return;
     /* Never alter a recording that is already in flight. */
-    if (s_rec_active || (*(const volatile uint8_t *)(uintptr_t)ADDR_MOVIE_REC_FLAG) != 0u) {
+    if (s_rec_active || s_rec_any || (*(const volatile uint8_t *)(uintptr_t)ADDR_MOVIE_REC_FLAG) != 0u) {
         if (s_api && s_api->ui_toast) s_api->ui_toast("录制中不能切换实况模式", 1200u);
         return;
     }
@@ -7948,7 +8073,7 @@ int s5_plugin_init(const S5CoreApi *api) {
         "iOS+安卓双输出",
     };
     static const char *const FMT_LABELS[2] = { "JPG", "HEIC" };
-    static const char *const SYNTH_LABELS[2] = { "拍完立即合成", "稍后批量合成" };
+    static const char *const SYNTH_LABELS[2] = { "拍完自动合成", "稍后批量合成" };
 
     static const S5UiItemSpec ctl_items[6] = {
         {
