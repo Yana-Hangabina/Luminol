@@ -1,27 +1,28 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) 2026 shejicat
  *
- * Format Factory Plugin: fmtfac.s5p (strict FAT32 8.3 name)
+ * Live Photo plugin: liveph.s5p (strict FAT32 8.3 name)
  *
- * Clean-slate Luminol relocatable plugin for Panasonic LUMIX DC-S5 (MC801 V2.90)
- * integrating 3 streaming format conversion engines + background uITRON worker:
- *   1. HLG Photo (.HSP) -> .HIF / .HEIC lossless HEVC re-mux
- *      - O(1) RAM streaming Annex-B NAL scan + SPS/hvcC + BT.2020/HLG nclx + self-contained EXIF
- *      - FAT32 8.3 safe (.HIF default) with optional .HEIC on exFAT (auto-fallback to .HIF on 0xA402)
- *   2. DC-S5 .RW2 (RawFormat 6) -> DC-S5M2 .RW2 (RawFormat 8 / pana8) streaming transcoder
- *      - Embedded audited 6 KiB S5M2 container skeleton + shooting EXIF/IFD0 transplant
- *      - Zero-shift APP1 EXIF model patch ("DC-S5M2" + MakerNote dialect)
- *      - Reuses companion camera-encoded .JPG for PREVIEW_FULL (0x0127) when shooting RAW+JPG
- *      - 2-pass streaming pana6 -> pana8 (2 Bayer rows in RAM, ~80 KiB total, zero 48 MB buffer!)
- *   3. Video (.MP4 / .MOV) -> Live Photo / Motion Photo (zero video re-encoding)
- *      - Platform selectable: Apple iOS Live Photo (.JPG + .MOV UUID + still-image-time),
- *        Android / Xiaohongshu Motion Photo (single .JPG with GCamera XMP + appended MP4), or Both
- *      - Cover selectable: Default (embedded video JPEG or latest JPG) or Pick-A-Frame
- *        (user saves any frame via S5 Playback "Save Video Frame" -> auto-pairs with pending video!)
- *   4. Background uITRON worker + FS open/close BL hooks (0x063E3CA8 / 0x063E3CD8 / 0x063E3DCA)
- *      - 100% outside Luminol's 49 redline regions; zero re-entrancy (worker calls FS directly)
- *      - Safe power-off teardown @ 0x0644F9BE waits for active write flush before LPDDR4 sleep
+ * In-camera Live Photo / Motion Photo for Panasonic LUMIX DC-S5 (MC801 V2.90).
+ * Based on Luminol Format Factory (shejicat/Luminol-FormatFactory).
+ *
+ *  1. HLG Photo (.HSP) -> .HIF / .HEIC lossless HEVC re-mux
+ *  2. DC-S5 .RW2 (RawFormat 6) -> DC-S5M2 .RW2 (RawFormat 8 / pana8) streaming transcoder
+ *  3. Headless Live Photo (3-second clip + hardware-decoded first frame)
+ *      - 3 s native movie limit via the movie max-duration callsite hook (0x068263CE)
+ *      - the first frame is decoded on the camera's own hardware path: async 0x065C6316
+ *        with video-FBDC 0x8AB1 input -> 0x0A31 10-bit 8+2 split-plane output, rounded to
+ *        8 bit and encoded by the bundled integer baseline JPEG encoder
+ *        (liveph_inc/jpeg_sw_impl.h)
+ *      - per-platform still format: Apple HEIC (MOV IDR -> HEIF) or JPG;
+ *        Android JPG or HEIC Motion Photo; target: iOS / Android / both
+ *      - compose right after the clip, or defer and "batch compose" from the menu later
+ *      - a compose interrupted by photo/recording is aborted, cleaned and re-queued
+ *  4. Background uITRON worker + FS open/close BL hooks (0x063E3CA8 / 0x063E3CD8 / 0x063E3DCA)
+ *      - outside Luminol's redline regions; zero re-entrancy (worker calls FS directly)
+ *      - safe power-off teardown @ 0x0644F9BE waits for active write flush before LPDDR4 sleep
  */
+
 
 #include <stdint.h>
 #ifndef FMTFAC_HOST_TEST
